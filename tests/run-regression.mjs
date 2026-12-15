@@ -14,6 +14,7 @@ const required = new Map([
   ['protocol-evidence-086.mjs',57],
   ['stopped-replay-review-087.mjs',34],
   ['timestamp-readback-088.mjs',21],
+  ['readback-integration-088.mjs',9],
 ]);
 const version = JSON.parse(read('manifest.json')).version;
 for (const path of ['index.js','runtime-low-memory.js']) {
