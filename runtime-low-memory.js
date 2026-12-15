@@ -205,7 +205,7 @@ function taskDisplayOutcome(job, error) {
     return { state: 'done', code: 'response_ready', label: job.attached ? '响应已接收 · 等待原生保存确认' : '响应已接收 · 切回查看' };
 }
 function shouldShowPendingHandoff(job, error) {
-    return !!job && !job.mismatch && !job.commitUncertain && !job.readbackPending && !job.saveFailed && !job.awaitingNativeSave
+    return !!job && !job.mismatch && !job.replayStoppedAt && !job.commitUncertain && !job.readbackPending && !job.saveFailed && !job.awaitingNativeSave
         && job.status !== 'stopped' && !error && (!job.attached || job.pendingDetach);
 }
 
@@ -701,7 +701,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         flushPersist(); queueRender();
     }
     // 前台已接回、已收完且确认保存过的任务才算处理完；保存失败或等待保存的必须留着。
-    const handled = job => !job.commitUncertain && !job.readbackPending && job.attached && !job.detaching && !job.pendingDetach && job.status !== 'running' && !!job.nativeEnded && !!job.nativeSaveConfirmed && !nativeSaveChains.has(job.key) && !nativeSaveFailures.has(job.key) && !job.saveFailed && !job.awaitingNativeSave;
+    const handled = job => !job.commitUncertain && !job.readbackPending && !job.replayStoppedAt && job.attached && !job.detaching && !job.pendingDetach && job.status !== 'running' && !!job.nativeEnded && !!job.nativeSaveConfirmed && !nativeSaveChains.has(job.key) && !nativeSaveFailures.has(job.key) && !job.saveFailed && !job.awaitingNativeSave;
     function settle() {
         if (isGenerating() || nativeStream() || nativeSaving?.() === true || reattachBusy || switching) return;
         for (const job of [...jobs.values()]) if (handled(job)) drop(job);
@@ -1249,7 +1249,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         // 后台写入还没落盘时先等它，再按“页面里实际加载到的版本”决定怎么收尾。
         if (bgActive) { scheduleReattach(120); return; }
         if (await reconcileExisting(job)) { render(); return; }
-        if (job.commitUncertain) return;
+        if (job.commitUncertain || job.replayStoppedAt) return;
         if (job.mismatch || job.saveFailed || job.awaitingNativeSave || jobError(job)) return;
         const written = markedIndex(job, 'pt_bg');
         if (written >= 0) {
@@ -1393,7 +1393,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     const bgEnabled = () => isOn() && settings.safeNativeCommit === false && settings.backgroundWrite !== false && !bgBlocked;
     function bgEligible(job, final) {
         if (disposed || !bgEnabled() || !jobs.has(job.id) || job.bgSkip) return false;
-        if (job.attached || job.detaching || job.pendingDetach || job.mismatch || job.readbackPending) return false;
+        if (job.attached || job.detaching || job.pendingDetach || job.mismatch || job.readbackPending || job.replayStoppedAt) return false;
         if (job.key === curKey || switching) return false;            // 打开着的聊天由酒馆自己写
         if (!job.head || job.failure || job.head.status >= 400 || (final && jobError(job))) return false;
         // 生成途中的进度保存默认关闭，需要在扩展设置里单独开启。
