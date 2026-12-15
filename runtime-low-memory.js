@@ -1,11 +1,11 @@
-/* 并行对话 0.8.5 — 低内存单页面后台生成（基于 0.6.8-r7）。
+/* 并行对话 0.8.6 — 低内存单页面后台生成（基于 0.6.8-r7）。
  *
  * 不再为每个会话启动第二个酒馆页面（iframe）。切换对话时，只把正在进行的
  * 生成请求留在后台继续接收；切回该对话后，由酒馆原生流程把保存下来的响应
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.8.5';
+const VERSION = '0.8.6';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
@@ -71,6 +71,55 @@ function knownStreamIncomplete(body) {
     }
     return recognized && !terminal;
 }
+// Bounded observational metadata only. Never execute tool calls or change transport/replay decisions.
+function inspectCompletionEvidence(body) {
+    const out = { format:'unknown', frames:0, invalidFrames:0, finishReasons:[], toolFrames:0, doneMarker:false, toolOnlyTerminal:false, limited:false };
+    if (typeof body !== 'string' || !body.trim()) return out;
+    if (body.length > 4000000) { out.limited = true; return out; }
+    const known = new Set(['stop','length','tool_calls','function_call','content_filter','end_turn','max_tokens','tool_use','stop_sequence','completed','failed','incomplete','cancelled']);
+    const reasons = new Set();
+    let hasText = false, hasRefusal = false, hasError = false;
+    const reason = value => { if (typeof value === 'string' && value) reasons.add(known.has(value) ? value : 'other'); };
+    const inspect = data => {
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+        out.frames++;
+        if (data.error || data.type === 'error' || data.type === 'response.failed' || data.status === 'failed' || data.type === 'response.incomplete' || data.status === 'incomplete') hasError = true;
+        if (data.promptFeedback?.blockReason || /refusal/.test(String(data.type || ''))) hasRefusal = true;
+        let tools = false;
+        for (const choice of Array.isArray(data.choices) ? data.choices : []) {
+            if (!choice || typeof choice !== 'object') continue;
+            reason(choice.finish_reason);
+            if (choice.finish_reason === 'content_filter' || choice.delta?.refusal || choice.message?.refusal) hasRefusal = true;
+            if (asText(choice.delta?.content ?? choice.message?.content ?? choice.text).trim()) hasText = true;
+            if (choice.delta?.tool_calls?.length || choice.message?.tool_calls?.length || choice.delta?.function_call || choice.message?.function_call) tools = true;
+        }
+        if (tools) out.toolFrames++;
+    };
+    try {
+        const whole = JSON.parse(body);
+        out.format = 'json'; inspect(whole);
+    } catch {
+        let sawSse = false, sawJson = false;
+        for (const line of body.split(/\r?\n/)) {
+            const raw = line.trim();
+            if (!raw || raw.startsWith(':') || /^(event|id|retry):/.test(raw)) continue;
+            const sse = raw.startsWith('data:');
+            if (sse) sawSse = true;
+            const value = sse ? raw.slice(5).trim() : raw;
+            if (value === '[DONE]') { out.doneMarker = true; continue; }
+            if (!value.startsWith('{')) { if (sse) out.invalidFrames++; continue; }
+            if (!sse) sawJson = true;
+            try { inspect(JSON.parse(value)); } catch { out.invalidFrames++; }
+        }
+        out.format = sawSse && sawJson ? 'mixed' : sawSse ? 'sse' : sawJson ? 'ndjson' : 'unknown';
+    }
+    out.finishReasons = [...reasons].sort();
+    out.toolOnlyTerminal = out.frames > 0 && out.invalidFrames === 0 && out.toolFrames > 0
+        && reasons.size > 0 && [...reasons].every(v => v === 'tool_calls' || v === 'function_call')
+        && !hasText && !hasRefusal && !hasError;
+    return out;
+}
+
 // Read-only consistency check. Never repair or delete another plugin's swipe data.
 // Transient native placeholders are allowed during generation, not as proof of a completed save.
 function stableSwipeState(message, required = false) {
@@ -143,6 +192,7 @@ function taskDisplayOutcome(job, error) {
     if (job.status === 'stopped') return { state: 'idle', code: 'stopped', label: '已主动停止 · 可查看任务记录' };
     if (error) {
         const reason = String(error).slice(0, 160);
+        if (job.protocolEvidence?.toolOnlyTerminal && ['未收到正文','接口没有返回内容'].includes(reason)) return { state: 'error', code: 'tool_call_no_text', label: '接口以工具调用结束 · 未返回正文（未执行工具）' };
         const uncertain = isUnconfirmedResponse(reason);
         const label = uncertain ? '响应待确认：' + reason : '请求异常：' + reason;
         return { state: 'error', code: uncertain ? 'response_unconfirmed' : 'request_error', label: label + (job.bgWritten || job.nativeSaveConfirmed ? ' · 聊天已有保存记录' : '') };
@@ -545,6 +595,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         let text = null;
         try {
             const body = bodyText(job);
+            job.protocolEvidence = inspectCompletionEvidence(body);
             text = responseFailure(body);
             if (!text && job.sig?.stream && knownStreamIncomplete(body)) text = '已知流式协议未收到结束信号';
             // TauriTavern 把上游错误包装成一条正文为“[API 错误]…”的普通回复，用它特有的 id 识别。
@@ -1892,7 +1943,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             replyStorage: { ...storageStatus, manualSaveRetries: manualSaveRetries.size },
             backgroundWrite: { safeNativeCommit: settings.safeNativeCommit !== false, enabled: bgEnabled(), progress: settings.backgroundProgress === true, blocked: bgBlocked, active: bgActive, fast: settings.safeNativeCommit === false && settings.fastWriteBack !== false },
             sessions: [...sessions.values()].map(s => ({ s: sid(s.key), here: s.key === curKey, unread: s.unread,
-                job: s.job ? { task: s.job.id, hostTrace: s.job.hostTrace || null, readbackPending: !!s.job.readbackPending, type: s.job.type, phase: taskPhase(s.job), displayCode: taskDisplayOutcome(s.job, jobError(s.job))?.code ?? null, nativeEnded: !!s.job.nativeEnded, nativeSaveObserved: !!s.job.nativeSaveObserved, nativeSaveConfirmed: !!s.job.nativeSaveConfirmed, bgWritten: !!s.job.bgWritten, saveFailed: !!s.job.saveFailed, awaitingNativeSave: !!s.job.awaitingNativeSave, truncated: !!s.job.truncated, status: s.job.status, commitUncertain: !!s.job.commitUncertain, attached: s.job.attached, detaching: s.job.detaching, http: s.job.head?.status ?? null, bytes: s.job.bytes, created: s.job.created, mismatch: !!s.job.mismatch } : null })),
+                job: s.job ? { task: s.job.id, hostTrace: s.job.hostTrace || null, protocolEvidence: (jobError(s.job), s.job.protocolEvidence || null), readbackPending: !!s.job.readbackPending, type: s.job.type, phase: taskPhase(s.job), displayCode: taskDisplayOutcome(s.job, jobError(s.job))?.code ?? null, nativeEnded: !!s.job.nativeEnded, nativeSaveObserved: !!s.job.nativeSaveObserved, nativeSaveConfirmed: !!s.job.nativeSaveConfirmed, bgWritten: !!s.job.bgWritten, saveFailed: !!s.job.saveFailed, awaitingNativeSave: !!s.job.awaitingNativeSave, truncated: !!s.job.truncated, status: s.job.status, commitUncertain: !!s.job.commitUncertain, attached: s.job.attached, detaching: s.job.detaching, http: s.job.head?.status ?? null, bytes: s.job.bytes, created: s.job.created, mismatch: !!s.job.mismatch } : null })),
             errors, log: logs.map(entry => entry.length > 2 ? `${entry[0]} ${entry[1]} ${JSON.stringify(entry[2])}` : `${entry[0]} ${entry[1]}`),
         };
     }
