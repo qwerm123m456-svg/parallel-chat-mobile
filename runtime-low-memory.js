@@ -1715,8 +1715,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 await verifyChatMessage(job.key, expected);
                 if (disposed || current().key !== job.key || c.chat[recovered] !== existing || sessions.get(job.key)?.job !== job
                     || recoveryReceiptIndex(job, c.chat, error) !== recovered
-                    || existing.mes !== expected.text || (existing.swipe_id ?? null) !== expected.swipe
-                    || (expected.swipeValues && (existing.swipes.length !== expected.swipeValues.length || expected.swipeValues.some((v, i) => existing.swipes[i] !== v)))) return false;
+                    || !snapshotStillMatches(existing, expected)) return false;
                 log('reply:existing-receipt-verified', {s:sid(job.key), index:recovered, parserOutcome:'unconfirmed'});
                 drop(job); return true;
             } catch (cause) {
