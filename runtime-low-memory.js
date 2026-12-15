@@ -1296,7 +1296,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     const bgEnabled = () => isOn() && settings.safeNativeCommit === false && settings.backgroundWrite !== false && !bgBlocked;
     function bgEligible(job, final) {
         if (disposed || !bgEnabled() || !jobs.has(job.id) || job.bgSkip) return false;
-        if (job.attached || job.detaching || job.pendingDetach || job.mismatch) return false;
+        if (job.attached || job.detaching || job.pendingDetach || job.mismatch || job.readbackPending) return false;
         if (job.key === curKey || switching) return false;            // 打开着的聊天由酒馆自己写
         if (!job.head || job.failure || job.head.status >= 400 || (final && jobError(job))) return false;
         // 生成途中的进度保存默认关闭，需要在扩展设置里单独开启。
@@ -1785,8 +1785,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         }
         const flight = singleFlight(manualSaveRetries, key, async () => {
             if (disposed || current().key !== key || !stillOwnsTask(sessions, key, job) || switching || reattachBusy || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true) throw new Error('会话状态已改变');
-            await reconcileExisting(job, {retryReadback:true});
-            if (stillOwnsTask(sessions, key, job)) throw new Error('尚未确认已有回复的保存记录');
+            const confirmed = await reconcileExisting(job, {retryReadback:true});
+            if (!confirmed || sessions.get(key)?.job) throw new Error('尚未确认已有回复的保存记录');
         });
         if (!flight.started) return;
         notify('正在核对已有记录，不会重新生成或保存。');
