@@ -120,6 +120,19 @@ function taskPhase(job) {
     return job.attached ? 'native_finalize_pending' : 'response_ready';
 }
 // Presentation only: do not use this classification to retry, replay, or override provider errors.
+function isUnconfirmedResponse(error) {
+    return ['未收到正文','接口没有返回内容','响应解析失败，无法确认完整回复'].includes(error);
+}
+// Only read an existing, finalized receipt. Never replay or write a response on this path.
+function recoveryReceiptIndex(job, chat, error) {
+    if (!job || job.status !== 'done' || job.failure || job.truncated || job.head?.status >= 400
+        || job.commitUncertain || !isUnconfirmedResponse(error)) return -1;
+    const index = receiptIndex(job, chat);
+    const message = chat?.[index];
+    const text = typeof message?.mes === 'string' ? message.mes.trim() : '';
+    if (!text || /^\.{3}$|^…$|^\[API 错误\]/.test(text) || message.extra?.pt_job) return -1;
+    return index;
+}
 function taskDisplayOutcome(job, error) {
     if (!job || job.status === 'running') return null;
     if (job.commitUncertain) return { state: 'error', code: 'commit_uncertain', label: '后处理结果待确认 · 禁止重复执行' };
@@ -127,7 +140,7 @@ function taskDisplayOutcome(job, error) {
     if (job.status === 'stopped') return { state: 'idle', code: 'stopped', label: '已主动停止 · 可查看任务记录' };
     if (error) {
         const reason = String(error).slice(0, 160);
-        const uncertain = ['未收到正文','接口没有返回内容','响应解析失败，无法确认完整回复'].includes(reason);
+        const uncertain = isUnconfirmedResponse(reason);
         const label = uncertain ? '响应待确认：' + reason : '请求异常：' + reason;
         return { state: 'error', code: uncertain ? 'response_unconfirmed' : 'request_error', label: label + (job.bgWritten || job.nativeSaveConfirmed ? ' · 聊天已有保存记录' : '') };
     }
@@ -553,8 +566,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         if (isGenerating() || nativeStream() || nativeSaving?.() === true || reattachBusy || switching) return;
         for (const job of [...jobs.values()]) if (handled(job)) drop(job);
         const job = sessions.get(current().key)?.job;
-        if (job?.attached && job.status !== 'running' && jobError(job) && !job.detaching && !job.pendingDetach && !job.commitUncertain && !nativeSaveChains.has(job.key) && !nativeSaveFailures.has(job.key) && !job.saveFailed && !job.awaitingNativeSave) { job.attached = false; job.mismatch = true; persist(); queueRender(); return; }
-        if (job?.attached && job.status !== 'running' && (job.nativeEnded || (job.finishedAt && Date.now() - job.finishedAt > 1200)) && !job.detaching && !job.pendingDetach && !job.commitUncertain && !nativeSaveChains.has(job.key) && !job.saveFailed && !job.awaitingNativeSave) {
+        if (job?.attached && job.status !== 'running' && jobError(job) && recoveryReceiptIndex(job, ctx().chat, jobError(job)) < 0 && !job.detaching && !job.pendingDetach && !job.commitUncertain && !nativeSaveChains.has(job.key) && !nativeSaveFailures.has(job.key) && !job.saveFailed && !job.awaitingNativeSave) { job.attached = false; job.mismatch = true; persist(); queueRender(); return; }
+        if (job?.attached && job.status !== 'running' && (recoveryReceiptIndex(job, ctx().chat, jobError(job)) >= 0 || job.nativeEnded || (job.finishedAt && Date.now() - job.finishedAt > 1200)) && !job.detaching && !job.pendingDetach && !job.commitUncertain && !nativeSaveChains.has(job.key) && !job.saveFailed && !job.awaitingNativeSave) {
             // A save not seen by this hook is not proof. Try normal reconciliation, without re-emitting events.
             if (!job.settlePending) { job.settlePending = true; void reconcileExisting(job).then(done => { if (!done && jobs.has(job.id) && !job.saveFailed) { job.attached = false; job.mismatch = true; persist(); queueRender(); } }).catch(error => logError('settle', error)).finally(() => { job.settlePending = false; }); }
         }
@@ -1621,8 +1634,24 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         return -1;
     }
     async function reconcileExisting(job) {
-        if (disposed || current().key !== job.key || job.status === 'running' || job.detaching || job.pendingDetach || jobError(job) || nativeSaveChains.has(job.key) || nativeSaveFailures.has(job.key) || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true) return false;
-        const c = ctx(), receipt = receiptIndex(job, c.chat), last = c.chat.length - 1;
+        if (disposed || current().key !== job.key || job.status === 'running' || job.detaching || job.pendingDetach || nativeSaveChains.has(job.key) || nativeSaveFailures.has(job.key) || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true) return false;
+        const c = ctx(), error = jobError(job);
+        if (error) {
+            const recovered = recoveryReceiptIndex(job, c.chat, error);
+            if (recovered < 0 || job.receiptReadbackAttempted || job.saveFailed || job.awaitingNativeSave || reattachBusy) return false;
+            const existing = c.chat[recovered];
+            job.receiptReadbackAttempted = true;
+            reattachBusy = true;
+            try {
+                await verifyChatMessage(job.key, messageSnapshot(recovered, existing));
+                if (disposed || current().key !== job.key || c.chat[recovered] !== existing || sessions.get(job.key)?.job !== job) return false;
+                log('reply:existing-receipt-verified', {s:sid(job.key), index:recovered, parserOutcome:'unconfirmed'});
+                drop(job); return true;
+            } catch (cause) {
+                job.saveFailed = true; persist(); logError('reply-existing-receipt', cause); return true;
+            } finally { reattachBusy = false; }
+        }
+        const receipt = receiptIndex(job, c.chat), last = c.chat.length - 1;
         const observed = job.nativeEnded && renderObserved.get(c.chat[last]) === job.id && nativeReplyCandidate(job, c.chat, last);
         const index = receipt >= 0 ? receipt : observed ? last : confirmedReplyIndex(job, c.chat, parsed(job).text);
         if (index < 0) return false;
