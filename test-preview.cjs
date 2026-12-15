@@ -1,0 +1,17 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const full=fs.readFileSync(__dirname+'/runtime-low-memory.js','utf8');
+const src=full.slice(full.indexOf('        mobilePreview() {'),full.indexOf('        exportDiagnostics, diagnosticReport,'));
+const key='character-a\nchat-a', other='character-b\nchat-b';
+const make=(over={})=>({id:'a',key,status:'running',attached:false,detaching:false,bgWritten:false,pendingDetach:false,bytes:500,startedAt:Date.now()-1000,lastByteAt:Date.now()-10,ac:new AbortController(),...over});
+const job=make(); const sessions=new Map([[key,{job}],[other,{job:make({id:'b',key:other})}]]);
+const sandbox={disposed:false,isOn:()=>true,switching:false,curKey:key,current:()=>({key:sandbox.curKey}),sessions,parsed:j=>({text:j.id==='a'?'正文 A':'正文 B',reasoning:'思考 '+j.id}),streamFixMode:()=> 'finish',Date};
+const c=vm.runInNewContext('({'+src+'})',sandbox);let count=0;const test=(label,fn)=>{fn();console.log('PASS '+label);count++;};
+test('detached live preview shows only current job',()=>{let p=c.mobilePreview();assert.equal(p.id,'a');assert.equal(p.text,'正文 A');assert.equal(p.reasoning,'思考 a');assert.equal(p.bytes,500);});
+test('switching hides preview',()=>{sandbox.switching=true;assert.equal(c.mobilePreview(),null);sandbox.switching=false;});
+test('new chat has its own preview',()=>{sandbox.curKey=other;assert.equal(c.mobilePreview().text,'正文 B');sandbox.curKey=key;});
+test('mismatched identity rejected',()=>{sandbox.current=()=>({key:other});assert.equal(c.mobilePreview(),null);sandbox.current=()=>({key:sandbox.curKey});});
+test('attached and pending-detach jobs hidden',()=>{for(const field of ['attached','detaching','bgWritten','pendingDetach']){job[field]=true;assert.equal(c.mobilePreview(),null);job[field]=false;}});
+test('completed/truncated retained for diagnostics',()=>{job.status='done';job.truncated=true;assert.equal(c.mobilePreview().truncated,true);job.status='running';job.truncated=false;});
+test('preview bounds without corrupting length',()=>{sandbox.parsed=()=>({text:'a'.repeat(25000),reasoning:'b'.repeat(17000)});const p=c.mobilePreview();assert.equal(p.text.length,24000);assert.equal(p.reasoning.length,16000);assert.equal(p.textLength,25000);assert.equal(p.reasoningLength,17000);});
+test('disabled extension hides preview',()=>{sandbox.isOn=()=>false;assert.equal(c.mobilePreview(),null);});
+console.log(`${count} new preview tests passed`);
