@@ -1,11 +1,11 @@
-/* 并行对话 0.8.0 — 低内存单页面后台生成（基于 0.6.8-r7）。
+/* 并行对话 0.8.1 — 低内存单页面后台生成（基于 0.6.8-r7）。
  *
  * 不再为每个会话启动第二个酒馆页面（iframe）。切换对话时，只把正在进行的
  * 生成请求留在后台继续接收；切回该对话后，由酒馆原生流程把保存下来的响应
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.8.0';
+const VERSION = '0.8.1';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
@@ -119,6 +119,28 @@ function taskPhase(job) {
     if (job.mismatch) return 'ownership_conflict';
     return job.attached ? 'native_finalize_pending' : 'response_ready';
 }
+// Presentation only: do not use this classification to retry, replay, or override provider errors.
+function taskDisplayOutcome(job, error) {
+    if (!job || job.status === 'running') return null;
+    if (job.commitUncertain) return { state: 'error', code: 'commit_uncertain', label: '后处理结果待确认 · 禁止重复执行' };
+    if (job.saveFailed || job.awaitingNativeSave) return { state: 'error', code: 'save_pending', label: '聊天保存待确认 · 已保留任务' };
+    if (job.status === 'stopped') return { state: 'idle', code: 'stopped', label: '已主动停止 · 可查看任务记录' };
+    if (error) {
+        const reason = String(error).slice(0, 160);
+        const uncertain = ['未收到正文','接口没有返回内容','响应解析失败，无法确认完整回复'].includes(reason);
+        const label = uncertain ? '响应待确认：' + reason : '请求异常：' + reason;
+        return { state: 'error', code: uncertain ? 'response_unconfirmed' : 'request_error', label: label + (job.bgWritten || job.nativeSaveConfirmed ? ' · 聊天已有保存记录' : '') };
+    }
+    if (job.mismatch) return { state: 'error', code: 'ownership_conflict', label: '任务归属待核对 · 可查看记录' };
+    if (job.nativeSaveConfirmed && job.nativeEnded) return { state: 'done', code: 'native_saved', label: '已完成 · 原生保存已确认' };
+    if (job.bgWritten) return { state: 'done', code: 'postprocess_pending', label: '回复已写入 · 等待原生收尾' };
+    return { state: 'done', code: 'response_ready', label: job.attached ? '响应已接收 · 等待原生保存确认' : '响应已接收 · 切回查看' };
+}
+function shouldShowPendingHandoff(job, error) {
+    return !!job && !job.mismatch && !job.commitUncertain && !job.saveFailed && !job.awaitingNativeSave
+        && job.status !== 'stopped' && !error && (!job.attached || job.pendingDetach);
+}
+
 function confirmedReplyIndex(job, chat, text) {
     if (!job || job.status !== 'done' || job.truncated || !text || !Array.isArray(chat)) return -1;
     const index = chat.length - 1, m = chat[index];
@@ -561,7 +583,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         if (switching) return;
         completionSound();
         completionAlert(job);
-        notify(jobError(job) ? `${cardLabel(job.key, job.name)} 的后台生成失败，切回可查看原因。` : `${cardLabel(job.key, job.name)} 的回复已完成，可以切回查看。`);
+        const outcome = taskDisplayOutcome(job, jobError(job));
+        notify(`${cardLabel(job.key, job.name)} · ${outcome?.label || '任务状态待查看'}`);
     }
     function pump(job, request) {
         request.then(async response => {
@@ -1722,7 +1745,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             replyStorage: { ...storageStatus },
             backgroundWrite: { safeNativeCommit: settings.safeNativeCommit !== false, enabled: bgEnabled(), progress: settings.backgroundProgress === true, blocked: bgBlocked, active: bgActive, fast: settings.safeNativeCommit === false && settings.fastWriteBack !== false },
             sessions: [...sessions.values()].map(s => ({ s: sid(s.key), here: s.key === curKey, unread: s.unread,
-                job: s.job ? { type: s.job.type, phase: taskPhase(s.job), status: s.job.status, commitUncertain: !!s.job.commitUncertain, attached: s.job.attached, detaching: s.job.detaching, http: s.job.head?.status ?? null, bytes: s.job.bytes, created: s.job.created, mismatch: !!s.job.mismatch } : null })),
+                job: s.job ? { type: s.job.type, phase: taskPhase(s.job), displayCode: taskDisplayOutcome(s.job, jobError(s.job))?.code ?? null, nativeEnded: !!s.job.nativeEnded, nativeSaveObserved: !!s.job.nativeSaveObserved, nativeSaveConfirmed: !!s.job.nativeSaveConfirmed, bgWritten: !!s.job.bgWritten, saveFailed: !!s.job.saveFailed, awaitingNativeSave: !!s.job.awaitingNativeSave, truncated: !!s.job.truncated, status: s.job.status, commitUncertain: !!s.job.commitUncertain, attached: s.job.attached, detaching: s.job.detaching, http: s.job.head?.status ?? null, bytes: s.job.bytes, created: s.job.created, mismatch: !!s.job.mismatch } : null })),
             errors, log: logs.map(entry => entry.length > 2 ? `${entry[0]} ${entry[1]} ${JSON.stringify(entry[2])}` : `${entry[0]} ${entry[1]}`),
         };
     }
@@ -1775,7 +1798,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         try {
             if (host.Notification?.permission !== 'granted') return;
             const key = job.key;
-            const note = new host.Notification('并行对话', { body: `${job.name || '角色'} ${jobError(job) ? '的后台生成失败' : '的回复已完成'}`, tag: 'pt-' + key });
+            const outcome = taskDisplayOutcome(job, jobError(job));
+            const note = new host.Notification('并行对话', { body: `${job.name || '角色'} · ${outcome?.label || '任务状态待查看'}`, tag: 'pt-' + key });
             notices.get(key)?.close?.(); notices.set(key, note);
             note.onclick = () => {
                 try { host.focus(); } catch { /* ignore */ }
@@ -1888,7 +1912,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     // while it is released/reconnected; keep all native flags/events intact.
     function updateHandoff() {
         const job = sessions.get(current().key)?.job;
-        const pending = job && !job.mismatch && (!job.attached || job.pendingDetach);
+        const pending = shouldShowPendingHandoff(job, jobError(job));
         const visible = !disposed && isOn() && !!((switching && jobs.size) || reattachBusy || replayArm || pending);
         handoffIndicator.hidden = !visible;
         if (!visible) { doc.body.removeAttribute('data-pt-handoff'); return; }
@@ -2103,8 +2127,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     }
     function stateOf(session, detail = true) {
         const job = session.job, here = session.key === curKey;
-        if (job?.commitUncertain) return { state: 'error', label: '后处理结果不确定 · 已保留，禁止重复执行' };
-        if (job?.saveFailed || job?.awaitingNativeSave) return { state: 'error', label: '回复保存尚未确认 · 数据已保留' };
+        if (job?.commitUncertain) return { state: 'error', label: '后处理结果待确认 · 禁止重复执行' };
+        if (job?.saveFailed || job?.awaitingNativeSave) return { state: 'error', label: '聊天保存待确认 · 已保留任务' };
         if (job?.status === 'running') {
             if (!detail) return { state: 'busy', busy: true, label: '' };
             if (here && job.attached && !job.detaching && !job.pendingDetach) return { state: 'busy', busy: true, label: '正在回复…' };
@@ -2112,12 +2136,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             if (!got.text && !got.reasoning && job.head && wholeBody(job)) return { state: 'busy', busy: true, label: job.bytes ? `后台生成中 · 非流式·已接收 ${Math.max(1, Math.round(job.bytes / 1024))} KB` : '后台生成中 · 非流式·接收中' };
             return { state: 'busy', busy: true, label: got.text ? `后台生成中 · 已收到 ${got.text.length} 字` : got.reasoning ? `后台生成中 · 正在思考（${got.reasoning.length} 字）` : '后台生成中 · 等待首个字' };
         }
-        if (job && (!job.attached || job.detaching || job.pendingDetach)) {
-            if (jobError(job)) return { state: 'error', label: '生成失败 · 保留记录后可重新发送' };
-            if (job.mismatch) return { state: 'error', label: '旧任务待核对 · 可保留记录后继续' };
-            if (job.bgWritten) return { state: 'done', label: here ? '正在收尾…' : job.truncated ? '已中断 · 已收到的部分已存入聊天' : '已完成 · 已存入聊天，切回即可看' };
-            return { state: 'done', label: here ? '正在写回…' : job.truncated ? '已中断 · 切回写入已收到的部分' : '已完成 · 点击切回查看' };
-        }
+        if (job) return taskDisplayOutcome(job, jobError(job));
         if (here && isGenerating()) return { state: 'busy', busy: true, label: '正在回复…' };
         return { state: 'idle', label: here ? '当前对话' : '待命' };
     }
@@ -2147,7 +2166,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             const dock = element('span', 'pt-dock'), faces = element('span', 'pt-dock-faces');
             for (const s of all) { const face = stablePortrait('dock:' + s.key, s); face.dataset.ptSession = s.key; face.dataset.unread = String(!!s.unread); faces.append(face); }
             if (!all.length) faces.append(portrait({ name: '并' }));
-            const label = element('span', 'pt-dock-label', completed.length ? `${completed.length} 个已完成` : '并行会话');
+            const label = element('span', 'pt-dock-label', completed.length ? `${completed.length} 个待查看` : '并行会话');
             label.append(element('span', 'pt-dock-note', !isOn() ? '点击开启' : running ? `${running} 个正在回复` : '点开查看会话'));
             dock.append(faces, label);
             launcher.replaceChildren(dock);
@@ -2249,7 +2268,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             const copy = element('span', 'pt-session-copy'), title = element('span', 'pt-title');
             title.append(element('span', 'pt-name', session.name));
             if (here) title.append(element('span', 'pt-current', '当前'));
-            else if (session.unread) title.append(element('span', 'pt-completed', '新回复'));
+            else if (session.unread) title.append(element('span', 'pt-completed', '待查看'));
             copy.append(title, element('span', 'pt-chat-name', session.chatId), element('span', 'pt-preview', preview(session).replace(/\s+/g, ' ') || '点击进入对话'), element('span', 'pt-status', status.label));
             open.append(stablePortrait('card:' + session.key, session), copy); sessionRow.append(open);
             const more = iconButton('会话操作', 'more', () => { controlsKey = controlsKey === session.key ? null : session.key; render(); });
@@ -2458,14 +2477,14 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         if (wantsGeneration && job && !job.attached && !nativeReplayClick) {
             if (jobError(job) && archiveDetached(job)) {
                 if (sendClick || enterSend) sendIntentAt = Date.now();
-                notify('旧任务记录已保留，继续正常发送。'); return;
+                log('send:archived-previous-task', { s: sid(job.key) }); return;
             }
             event.preventDefault(); event.stopImmediatePropagation();
             log('send:blocked-pending-reply', { s: sid(job.key), replay: !!replayArm, mismatch: !!job.mismatch });
             if (!job.mismatch && !jobError(job)) {
                 scheduleReattach(50);
                 notify('这份聊天的后台回复正在接回，请稍后再发送；仍可切换其他会话。');
-            } else { notify('正在核对已显示的回复；未确认的旧任务可保留记录后释放，无需丢弃。'); scheduleReattach(50); }
+            } else { notify('上一任务结果待确认；可在会话操作中查看原因或安全保留记录。'); scheduleReattach(50); }
             return;
         }
         if (sendClick || enterSend) sendIntentAt = Date.now();
