@@ -1,15 +1,16 @@
-/* 并行对话 0.8.1 — 低内存单页面后台生成（基于 0.6.8-r7）。
+/* 并行对话 0.8.2 — 低内存单页面后台生成（基于 0.6.8-r7）。
  *
  * 不再为每个会话启动第二个酒馆页面（iframe）。切换对话时，只把正在进行的
  * 生成请求留在后台继续接收；切回该对话后，由酒馆原生流程把保存下来的响应
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.8.1';
+const VERSION = '0.8.2';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
 const ARCHIVE = STORE + '.archived.v1';
+const DIAGNOSTIC_ARCHIVE = STORE + '.diagnostic-history.v1';
 const STORE_LIMIT = 1500000;
 const GEN_URL = /\/api\/(?:backends\/(?:chat-completions|text-completions|kobold)\/generate|novelai\/generate(?:-stream)?)(?:[?#]|$)/;
 const TYPES = ['normal', 'regenerate', 'swipe', 'continue'];
@@ -154,6 +155,41 @@ function shouldShowPendingHandoff(job, error) {
         && job.status !== 'stopped' && !error && (!job.attached || job.pendingDetach);
 }
 
+// Only bounded diagnostic metadata, never model responses or request payloads.
+const DIAGNOSTIC_ARCHIVE_LIMIT = 200;
+function archiveDiagnosticRecord(job, error, now) {
+    const http = Number.isInteger(job.head?.status) ? job.head.status : null;
+    const code = taskDisplayOutcome(job, error)?.code || 'unknown';
+    const reason = isUnconfirmedResponse(error) ? 'response_unconfirmed'
+        : job.status === 'stopped' ? 'stopped'
+        : job.truncated ? 'transport_incomplete'
+        : http >= 400 ? 'http_error'
+        : error === '接口返回拒绝或过滤状态' ? 'provider_refusal'
+        : error === '接口返回未完成状态' ? 'provider_incomplete'
+        : 'request_error';
+    return { id:job.id, archivedAt:now, finishedAt:job.finishedAt || null, status:job.status,
+        type:job.type, code, reason, http, bytes:Math.max(0, Number(job.bytes) || 0) };
+}
+function mergeDiagnosticArchive(old, record) {
+    if (!Array.isArray(old)) throw new Error('诊断归档格式异常');
+    return [...old.filter(item => item?.id !== record.id), record].slice(-DIAGNOSTIC_ARCHIVE_LIMIT);
+}
+function canAutoArchiveFailure(job, error) {
+    return !!error && !!job && !job.bytes && !job.keepPartial && !job.truncated && !isUnconfirmedResponse(error);
+}
+// The map is populated synchronously before the operation begins.
+function singleFlight(map, key, operation) {
+    if (map.has(key)) return { started:false, promise:map.get(key) };
+    const promise = Promise.resolve().then(operation).finally(() => {
+        if (map.get(key) === promise) map.delete(key);
+    });
+    map.set(key, promise);
+    return { started:true, promise };
+}
+function stillOwnsTask(sessions, key, owner) {
+    return (sessions.get(key)?.job || null) === (owner || null);
+}
+
 function confirmedReplyIndex(job, chat, text) {
     if (!job || job.status !== 'done' || job.truncated || !text || !Array.isArray(chat)) return -1;
     const index = chat.length - 1, m = chat[index];
@@ -285,6 +321,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     const renderObserved = new WeakMap();
     const nativeSaveFailures = new Map();
     const nativeSaveChains = new Map(), nativeSaveSequence = new Map();
+    const manualSaveRetries = new Map();
     const drafts = new Map();                       // 每个会话各自的未发送草稿
     let storageStatus = { state: 'empty', omitted: 0 };
     // 后台写入聊天文件
@@ -576,7 +613,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         if (job.finishedAt) return;
         if (job.status === 'running') job.status = 'done';
         job.finishedAt = Date.now();
-        log('job:finish', { s: sid(job.key), status: job.status, http: job.head?.status ?? null, bytes: job.bytes, attached: job.attached, error: error ? String(error.name || 'Error') : null });
+        log('job:finish', { s: sid(job.key), task:job.id, status: job.status, http: job.head?.status ?? null, bytes: job.bytes, attached: job.attached, error: error ? String(error.name || 'Error') : null });
         const front = job.front; job.front = null;
         if (front) { try { error ? front.error(error) : front.close(); } catch { /* 原生端已取消读取 */ } }
         if (error) { job.failure = error; job.truncated = true; if (!job.head) job.onFail?.(error); }
@@ -640,6 +677,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             const onAbort = () => {
                 signal?.removeEventListener('abort', onAbort);
                 const userStop = !job.detaching;
+                log('transport:consumer-abort', {s:sid(job.key), task:job.id, detaching:!!job.detaching, pendingDetach:!!job.pendingDetach, attached:!!job.attached, transportStatus:job.status, bytes:job.bytes, interpretedAsStop:userStop});
                 if (userStop && job.status === 'running') {
                     job.keepPartial = job.bytes > 0; job.awaitingNativeSave = job.keepPartial;
                     job.status = 'stopped'; try { job.ac.abort(); } catch { /* ignore */ }
@@ -694,6 +732,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         // 滑动生成：此刻 swipe_id 指向即将生成的那一格。
         if (job.type === 'swipe') job.swipeIndex = Number(ctx().chat[job.baseLength - 1]?.swipe_id) || 0;
         jobs.set(job.id, job); session.job = job; session.unread = false; arm.gen.jobId = job.id;
+        log('job:created', {s:sid(job.key), task:job.id, type:job.type});
         let request;
         try { request = nativeFetch.call(host, input, { ...(init || {}), signal: job.ac.signal }); }
         catch (error) { drop(job); throw error; }
@@ -910,7 +949,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             if (finished.info.key && finished.info.key === curKey) { fgFinishedKey = curKey; queueRender(); }
         }, 300);
     });
-    on(events.GENERATION_STOPPED, () => { if (armed?.gen === gen) armed = null; building = null; lastStoppedAt = Date.now(); fgFinishedKey = null; log('gen:stopped'); generationOver(); runDeferredSwitch(); });
+    on(events.GENERATION_STOPPED, () => { if (armed?.gen === gen) armed = null; building = null; lastStoppedAt = Date.now(); fgFinishedKey = null; log('gen:stopped', {s:sid(current().key), task:gen?.jobId || null, detaching:!!sessions.get(current().key)?.job?.detaching, switching}); generationOver(); runDeferredSwitch(); });
     function runDeferredSwitch() {
         if (!deferredSwitch || disposed) return;
         const { target, fromKey } = deferredSwitch; deferredSwitch = null;
@@ -944,19 +983,21 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     function messageSnapshot(index, message) { if (!stableSwipeState(message)) throw new Error('回复分支尚不完整，不能确认保存'); return {index, text:message.mes, swipe:message.swipe_id == null ? null : message.swipe_id, swipeValues:Array.isArray(message.swipes) ? message.swipes.slice() : null, receipt:message.extra?.pt_finalized || null, ended:message.extra?.pt_ended || null}; }
     async function saveCurrentChat(key, expected = null) {
         if (disposed || current().key !== key) throw new Error('聊天在保存前已改变');
+        const owner = sessions.get(key)?.job || null;
         await ctx().saveChat();
         while (nativeSaveChains.has(key)) await nativeSaveChains.get(key);
         if (nativeSaveFailures.has(key)) throw nativeSaveFailures.get(key);
-        if (current().key !== key) throw new Error('聊天在保存途中已改变');
+        if (disposed || current().key !== key || !stillOwnsTask(sessions, key, owner)) throw new Error('聊天或任务在保存途中已改变');
         if (expected) await verifyChatMessage(key, expected);
-        const job = sessions.get(key)?.job; if (job) { job.saveFailed = false; job.awaitingNativeSave = false; }
+        if (disposed || current().key !== key || !stillOwnsTask(sessions, key, owner)) throw new Error('聊天或任务在核对途中已改变');
+        if (owner) { owner.saveFailed = false; owner.awaitingNativeSave = false; }
     }
     async function detach(job) {
         if (!job.attached || job.detaching) return false;
         job.detaching = true; job.nativeEnded = false; job.nativeSaveConfirmed = false; job.nativeSaveObserved = false;
         const processor = nativeStream();
         let completed = false;
-        log('detach:start', { s: sid(job.key), type: job.type, bytes: job.bytes });
+        log('detach:start', { s: sid(job.key), task:job.id, type: job.type, bytes: job.bytes });
         let ended = false;
         const onEnded = () => { ended = true; };
         emitter.on(events.GENERATION_ENDED, onEnded);
@@ -1002,7 +1043,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             job.attached = !completed; job.detaching = false; job.front = null; job.onHead = null; job.onFail = null;
         }
         if (job.status !== 'running') { const session = sessions.get(job.key); if (session?.job === job) session.unread = true; persist(); }
-        log('detach:done', { s: sid(job.key), created: job.created, status: job.status });
+        log('detach:done', { s: sid(job.key), task:job.id, created: job.created, status: job.status });
         queueRender();
         return true;
     }
@@ -1690,15 +1731,17 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     function archiveDetached(job) {
         if (!job || job.commitUncertain || job.status === 'running' || job.attached || job.detaching || job.pendingDetach || job.bgWritten || job.bgQueued || bgActive || job.saveFailed || job.awaitingNativeSave || nativeSaveFailures.has(job.key) || nativeSaveChains.has(job.key) || current().key !== job.key || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true || !ctx().chat.length || doc.getElementById('curEditTextarea')?.offsetParent || markedIndex(job, 'pt_bg') >= 0 || markedIndex(job) >= 0) return false;
         try {
-            const old = JSON.parse(host.localStorage.getItem(ARCHIVE) || '[]');
-            if (!Array.isArray(old)) throw new Error('备份格式异常');
             const error = jobError(job);
-            const item = { id: job.id, key: job.key, finishedAt: job.finishedAt, archivedAt: Date.now(), error, body: error ? '' : bodyText(job) };
-            const next = JSON.stringify([...old.filter(x => x.id !== job.id), item]);
+            const key = error ? DIAGNOSTIC_ARCHIVE : ARCHIVE;
+            const old = JSON.parse(host.localStorage.getItem(key) || '[]');
+            if (!Array.isArray(old)) throw new Error('备份格式异常');
+            const records = error ? mergeDiagnosticArchive(old, archiveDiagnosticRecord(job, error, Date.now()))
+                : [...old.filter(x => x.id !== job.id), { id:job.id, key:job.key, finishedAt:job.finishedAt, archivedAt:Date.now(), error:null, body:bodyText(job) }];
+            const next = JSON.stringify(records);
             if (next.length > STORE_LIMIT) throw new Error('备份空间已满');
-            host.localStorage.setItem(ARCHIVE, next);
-            if (host.localStorage.getItem(ARCHIVE) !== next) throw new Error('备份校验失败');
-            drop(job); log('reply:archived', { s: sid(job.key), failed: !!error }); return true;
+            host.localStorage.setItem(key, next);
+            if (host.localStorage.getItem(key) !== next) throw new Error('备份校验失败');
+            drop(job); log('reply:archived', { s: sid(job.key), failed: !!error, metadataOnly:!!error }); return true;
         } catch (error) { logError('reply-archive', error); notify('无法安全保留旧任务，未释放：' + shortError(error)); return false; }
     }
     async function writeDirect(job) {
@@ -1775,10 +1818,10 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             mainApi: (() => { try { return ctx().mainApi; } catch { return null; } })(),
             group: !!current().group, current: sid(curKey),
             state: { ...genState(), switching, switchingForMs: switching ? Date.now() - switchingSince : 0, reattachBusy, replayArmed: !!replayArm, fetchArmed: !!armed, parallelOn: isOn(), fetchHooked: host.fetch === parallelFetch, hasPromptEvent: !!events.GENERATE_AFTER_DATA, launcherSide, panelOpen, drafts: drafts.size },
-            replyStorage: { ...storageStatus },
+            replyStorage: { ...storageStatus, manualSaveRetries: manualSaveRetries.size },
             backgroundWrite: { safeNativeCommit: settings.safeNativeCommit !== false, enabled: bgEnabled(), progress: settings.backgroundProgress === true, blocked: bgBlocked, active: bgActive, fast: settings.safeNativeCommit === false && settings.fastWriteBack !== false },
             sessions: [...sessions.values()].map(s => ({ s: sid(s.key), here: s.key === curKey, unread: s.unread,
-                job: s.job ? { type: s.job.type, phase: taskPhase(s.job), displayCode: taskDisplayOutcome(s.job, jobError(s.job))?.code ?? null, nativeEnded: !!s.job.nativeEnded, nativeSaveObserved: !!s.job.nativeSaveObserved, nativeSaveConfirmed: !!s.job.nativeSaveConfirmed, bgWritten: !!s.job.bgWritten, saveFailed: !!s.job.saveFailed, awaitingNativeSave: !!s.job.awaitingNativeSave, truncated: !!s.job.truncated, status: s.job.status, commitUncertain: !!s.job.commitUncertain, attached: s.job.attached, detaching: s.job.detaching, http: s.job.head?.status ?? null, bytes: s.job.bytes, created: s.job.created, mismatch: !!s.job.mismatch } : null })),
+                job: s.job ? { task: s.job.id, type: s.job.type, phase: taskPhase(s.job), displayCode: taskDisplayOutcome(s.job, jobError(s.job))?.code ?? null, nativeEnded: !!s.job.nativeEnded, nativeSaveObserved: !!s.job.nativeSaveObserved, nativeSaveConfirmed: !!s.job.nativeSaveConfirmed, bgWritten: !!s.job.bgWritten, saveFailed: !!s.job.saveFailed, awaitingNativeSave: !!s.job.awaitingNativeSave, truncated: !!s.job.truncated, status: s.job.status, commitUncertain: !!s.job.commitUncertain, attached: s.job.attached, detaching: s.job.detaching, http: s.job.head?.status ?? null, bytes: s.job.bytes, created: s.job.created, mismatch: !!s.job.mismatch } : null })),
             errors, log: logs.map(entry => entry.length > 2 ? `${entry[0]} ${entry[1]} ${JSON.stringify(entry[2])}` : `${entry[0]} ${entry[1]}`),
         };
     }
@@ -2310,7 +2353,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 const controls = element('div', 'pt-actions');
                 if (status.busy) controls.append(button('停止生成', () => stopSession(session)));
                 if (job && !job.attached && job.status !== 'running' && job.head && job.mismatch && here && !jobError(job) && markedIndex(job) >= 0) controls.append(button('直接写入原消息', () => void writeDirect(job)));
-                if (job && !job.attached && job.status !== 'running' && here && (job.mismatch || jobError(job))) controls.append(button(jobError(job) ? '保留错误并释放任务' : '保留未写入回复并释放任务（不会加入聊天）', () => { if (archiveDetached(job)) { notify('旧任务已保留，不再占用会话。请正常发送。'); render(); } }));
+                if (job && !job.attached && job.status !== 'running' && here && (job.mismatch || jobError(job))) controls.append((jobError(job) && job.bytes > 0 ? confirmButton('保留错误并释放（仅诊断）', '不会备份回复，再点确认', 'archive:' + session.key, () => { if (archiveDetached(job)) { notify('已保留诊断信息，未备份回复正文。'); render(); } })
+                    : button(jobError(job) ? '保留错误并释放任务' : '保留未写入回复并释放任务（不会加入聊天）', () => { if (archiveDetached(job)) { notify('旧任务记录已保留，不再占用会话。'); render(); } })));
                 if (job && !job.attached && job.status !== 'running' && job.head && job.bytes > 0 && !jobError(job)) controls.append(button('复制回复', () => void copyJob(job)));
                 if (job && !job.attached && !job.bgWritten) { const discard = confirmButton('丢弃回复', '再点一次确认丢弃', 'discard:' + session.key, () => drop(job, { abort: true })); discard.classList.add('pt-danger'); controls.append(discard); }
                 if (job?.bgWritten && !here) controls.append(element('span', 'pt-muted', '回复已存入聊天，切回即可看'));
@@ -2322,6 +2366,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         }
         const footer = element('div', 'pt-footer');
         try { const count = JSON.parse(host.localStorage.getItem(ARCHIVE) || '[]').length; if (count) panel.append(button('复制已保留任务记录（' + count + '）', () => void copyText(host.localStorage.getItem(ARCHIVE) || '[]', '已复制本地备份，请注意隐私。'))); } catch { /* 保留原始备份 */ }
+        try { const history = JSON.parse(host.localStorage.getItem(DIAGNOSTIC_ARCHIVE) || '[]'); if (Array.isArray(history) && history.length) panel.append(button('复制错误诊断记录（' + history.length + '）', () => void copyText(host.localStorage.getItem(DIAGNOSTIC_ARCHIVE) || '[]', '已复制错误诊断，不含聊天正文。'))); } catch { /* 不修改损坏的归档 */ }
         footer.append(button('退出并行', () => setEnabled(false)), element('span', '', `v${VERSION}`), button('设置', () => { menuOpen = !menuOpen; render(); })); panel.append(footer);
         if (menuOpen) {
             const menu = element('div', 'pt-menu');
@@ -2495,9 +2540,23 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         if (wantsGeneration && !nativeReplayClick && job?.commitUncertain) { event.preventDefault(); event.stopImmediatePropagation(); notify('上次消息后处理结果尚未确认，已保留回复，避免重复处理。'); return; }
         if (wantsGeneration && !nativeReplayClick && (nativeSaveFailures.has(current().key) || job?.saveFailed || job?.awaitingNativeSave)) {
             event.preventDefault(); event.stopImmediatePropagation();
-            const key = current().key;
-            notify('这份回复尚未保存，正在重试保存；成功后可再次发送。');
-            void saveCurrentChat(key).then(() => { settle(); scheduleReattach(50); queueRender(); }, error => notify('保存重试失败，回复已保留：' + shortError(error)));
+            const key = current().key, owner = job;
+            if (manualSaveRetries.has(key) || nativeSaveChains.has(key)) return;
+            if (switching || reattachBusy || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true) {
+                notify('原生流程尚未结束，暂不重试保存；输入内容已保留。'); return;
+            }
+            const retry = singleFlight(manualSaveRetries, key, async () => {
+                if (disposed || current().key !== key || !stillOwnsTask(sessions, key, owner)
+                    || switching || reattachBusy || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true)
+                    throw new Error('聊天状态已改变，未执行保存重试');
+                await saveCurrentChat(key);
+            });
+            if (retry.started) {
+                notify('正在重试保存；不会重新调用模型。');
+                void retry.promise.then(() => {
+                    if (!disposed && current().key === key && stillOwnsTask(sessions, key, owner)) { settle(); scheduleReattach(50); queueRender(); }
+                }, error => { if (!disposed && current().key === key && stillOwnsTask(sessions, key, owner)) notify('保存重试失败，回复已保留：' + shortError(error)); });
+            }
             return;
         }
         if (wantsGeneration && isOn() && !nativeReplayClick && (switching || reattachBusy || job?.pendingDetach || (!isGenerating() && nativeStream()))) {
@@ -2508,7 +2567,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         }
         if (wantsGeneration && job?.attached && job.status !== 'running' && !nativeReplayClick) { event.preventDefault(); event.stopImmediatePropagation(); settle(); notify('正在确认上一条回复的保存结果；输入内容已保留。'); return; }
         if (wantsGeneration && job && !job.attached && !nativeReplayClick) {
-            if (jobError(job) && archiveDetached(job)) {
+            if (canAutoArchiveFailure(job, jobError(job)) && archiveDetached(job)) {
                 if (sendClick || enterSend) sendIntentAt = Date.now();
                 log('send:archived-previous-task', { s: sid(job.key) }); return;
             }
@@ -2551,7 +2610,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         return !disposed && !switching && !pendingSwitch && !reattachBusy && !replayArm && !(armed && Date.now() <= armed.until) && !buildingNow()
             && !isGenerating() && !isSwiping() && !nativeStream() && nativeSaving?.() !== true && !profile?.blocked && !bgActive
             && ![...jobs.values()].some(job => job.status === 'running' || !job.bgWritten)
-            && !nativeSaveChains.size && !nativeSaveFailures.size && !drafts.size && !doc.getElementById('send_textarea')?.value;
+            && !nativeSaveChains.size && !manualSaveRetries.size && !nativeSaveFailures.size && !drafts.size && !doc.getElementById('send_textarea')?.value;
     }
     const controller = {
         version: VERSION, mode: 'low-memory', canReload, openSession,
