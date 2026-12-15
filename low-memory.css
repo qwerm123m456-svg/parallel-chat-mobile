@@ -146,7 +146,3 @@ body[data-pt-handoff="true"] :is(#send_but,#mes_stop){visibility:hidden!importan
 #pt-panel[data-night="true"] .pt-card[data-state="error"] .pt-status{color:#ffb3b3}
 #pt-launcher .pt-portrait[data-unread="true"]{box-shadow:0 0 0 2px #c28880}
 #pt-launcher[data-night="true"] .pt-portrait[data-unread="true"]{box-shadow:0 0 0 2px #ba7e94}
-
-/* Mobile preview: plain text, bounded height, independent from native chat. */
-#pt-mobile-preview{position:fixed;z-index:1500;bottom:calc(100px + env(safe-area-inset-bottom,0px));left:8px;right:8px;max-width:620px;margin:auto;max-height:38dvh;overflow:auto;overscroll-behavior:contain;padding:8px 10px;border:1px solid var(--SmartThemeBorderColor,#888);border-radius:12px;background:var(--SmartThemeBlurTintColor,#28262c);color:var(--SmartThemeBodyColor,#eee);backdrop-filter:blur(12px);font-size:12px;box-sizing:border-box}
-#pt-mobile-preview summary{cursor:pointer;font-weight:bold;min-height:24px}#pt-mobile-preview pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;max-height:17dvh;overflow:auto;margin:4px 0;padding:3px 0}#pt-mobile-preview .pt-mobile-preview-meta{font-size:11px;opacity:.8;overflow-wrap:anywhere;margin:4px 0}

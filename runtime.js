@@ -1,4 +1,4 @@
-/* Parallel Tavern 0.7.11-mobile.1 — Tavern Helper global script.
+/* Parallel Tavern 0.7.10 — Tavern Helper global script.
  * No external dependencies, new API keys, custom generation or chat-file writes.
  * Each mounted same-origin document keeps its own native SillyTavern pipeline.
  */
@@ -45,7 +45,7 @@
         console.error('[Parallel Tavern startup]', error);
         let target = host;
         try { target ||= window.parent; } catch { target = window; }
-        const message = `并行对话 v0.7.11-mobile.1 启动失败：${String(error?.message || error).slice(0, 350)}`;
+        const message = `并行对话 v0.7.10 启动失败：${String(error?.message || error).slice(0, 350)}`;
         try {
             const d = target.document;
             d.getElementById('pt-startup-error')?.remove();
@@ -116,7 +116,7 @@
     function install(host) {
     const doc = host.document;
     let launcherVisible = host.__PT_EXTENSION_CONFIG__?.showLauncher !== false;
-    const VERSION = '0.7.11-mobile.1';
+    const VERSION = '0.7.10';
     const iosBrowser = /iPhone|iPad|iPod/.test(host.navigator.userAgent) || (host.navigator.platform === 'MacIntel' && host.navigator.maxTouchPoints > 1);
     let previousPageStage = null;
     let currentPageStage = null;
@@ -640,21 +640,9 @@
         try { return session.win.__PT_CORE__?.isChatSaving === true || saveProtection(session)?.pendingWrites > 0 || saveProtection(session)?.writeFailed === true; }
         catch { return false; }
     }
-    function progressSummary(session) {
-        const p = session.mobileProgress;
-        if (!p) return null;
-        return { eventCount: p.events, lastEventAgoMs: p.lastAt ? Date.now() - p.lastAt : null,
-            sinceMs: p.started ? Date.now() - p.started : null, stops: p.stops, ends: p.ends,
-            lastTextLength: p.lastTextLength, reasoningDone: p.reasoningDone };
-    }
     function activityLabel(session) {
         if (saveProtection(session)?.writeFailed) return '待保存或保存失败 · 回复仍在此窗口';
-        if (isGenerating(session)) {
-            const p = progressSummary(session);
-            if (p?.eventCount) return `正在回复 · ${p.eventCount} 次流更新 · ${Math.floor(p.lastEventAgoMs / 1000)}秒前`;
-            return '正在回复 · 等待流更新';
-        }
-        return isSaving(session) ? '正在保存…' : session.status;
+        return isGenerating(session) ? '正在回复…' : isSaving(session) ? '正在保存…' : session.status;
     }
     function isBusy(session) {
         try {
@@ -1101,22 +1089,11 @@
             // 后台总结等 quiet 生成不算回复：不提示、不标记完成。
             // 不置 busy，于是其结束事件里 wasBusy 为假，不会响铃或标记完成。
             if (type === 'quiet') return;
-            session.mobileProgress = { started: Date.now(), events: 0, lastAt: 0, stops: 0, ends: 0, lastTextLength: 0, reasoningDone: false };
             session.generationSeen = true;
             session.unreadCompletion = false;
             session.busy = true; session.status = '生成中'; session.error = null; queueRender();
         }, session);
-        on(c.eventSource, events.STREAM_TOKEN_RECEIVED, value => {
-            const p = session.mobileProgress;
-            if (!session.busy || !p) return;
-            p.events++; p.lastAt = Date.now();
-            if (typeof value === 'string') p.lastTextLength = value.length;
-        }, session);
-        on(c.eventSource, events.STREAM_REASONING_DONE, () => {
-            if (session.mobileProgress) session.mobileProgress.reasoningDone = true;
-        }, session);
         on(c.eventSource, events.GENERATION_ENDED, () => {
-            if (session.mobileProgress) session.mobileProgress.ends++;
             const wasBusy = session.busy; session.busy = false; session.status = '生成已结束';
             if (wasBusy && enabled) completionSound();
             if (wasBusy && enabled && activeId !== session.id) session.unreadCompletion = true;
@@ -1130,7 +1107,6 @@
         on(c.eventSource, events.MESSAGE_SENT, touchRecent, session);
         on(c.eventSource, events.MESSAGE_RECEIVED, touchRecent, session);
         on(c.eventSource, events.GENERATION_STOPPED, () => {
-            if (session.mobileProgress) session.mobileProgress.stops++;
             // Native core can still be saving after STOPPED; isBusy also reads it.
             session.busy = false; session.status = '已停止'; queueRender();
         }, session);
@@ -1808,9 +1784,7 @@
             startupTiming: { ...startupTiming },
             iosFixedLayer: iosBrowser, previousPageStage,
             launcherVisible, enabled, appReady, activeSession: activeId, lastAction,
-            mobileCompatibility: { nativeEventObservationOnly: true, switchCallsStop: false,
-                globalStopExtension: !!host.__twintailPlugin__ || host.__twintailPlugin_loaded__ === true },
-            sessions: [...sessions.values()].map(s => ({ id: s.id, ready: s.ready, busy: isBusy(s), generating: isGenerating(s), saving: isSaving(s), generationEventActive: !!s.busy, streamProgress: progressSummary(s), nativeGenerating: s.win?.__PT_CORE__?.is_send_press === true, status: s.status, error: s.error || null, hasCore: !!s.win?.__PT_CORE__, needsConfirmation: !!s.needsConfirmation, attached: !!s.attached, appInitializedReceived: !!s.appInitializedReceived, appReadyReceived: !!s.appReadyReceived, phase: s.phase || null, lastErrorPhase: s.lastErrorPhase || null, blockedBootWrites: s.blockedBootWrites || 0,sourceInput: s.sourceInput || null, issues: s.issues || [], child: childState(s) })),
+            sessions: [...sessions.values()].map(s => ({ id: s.id, ready: s.ready, busy: isBusy(s), generating: isGenerating(s), saving: isSaving(s), generationEventActive: !!s.busy, nativeGenerating: s.win?.__PT_CORE__?.is_send_press === true, status: s.status, error: s.error || null, hasCore: !!s.win?.__PT_CORE__, needsConfirmation: !!s.needsConfirmation, attached: !!s.attached, appInitializedReceived: !!s.appInitializedReceived, appReadyReceived: !!s.appReadyReceived, phase: s.phase || null, lastErrorPhase: s.lastErrorPhase || null, blockedBootWrites: s.blockedBootWrites || 0,sourceInput: s.sourceInput || null, issues: s.issues || [], child: childState(s) })),
             // Deliberately exclude prompts, messages, names, URLs and credentials.
             userAgent: host.navigator.userAgent,
         };

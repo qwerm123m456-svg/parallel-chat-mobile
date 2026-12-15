@@ -5,7 +5,7 @@
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.7.11-mobile.1';
+const VERSION = '0.7.12';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
@@ -20,7 +20,7 @@ const NULL_BODY = [101, 204, 205, 304];
 // ---------------------------------------------------------------------------
 const asText = value => typeof value === 'string' ? value
     : Array.isArray(value) ? value.map(part => typeof part === 'string' ? part : (part?.type === 'text' || part?.text) && !part.thought ? part.text || '' : '').join('') : '';
-function pickLegacy(data, out) {
+function pick(data, out) {
     if (!data || typeof data !== 'object') return;
     const choice = data.choices?.[0];
     const parts = data.candidates?.[0]?.content?.parts;
@@ -34,102 +34,19 @@ function pickLegacy(data, out) {
         || (typeof data.delta?.thinking === 'string' ? data.delta.thinking : '')
         || (Array.isArray(parts) ? parts.filter(p => p.thought).map(p => p.text || '').join('') : '');
 }
-
-// PC_BODY_FIX_20261215_R1: keep visible text separate from reasoning.
-const pcResponseStates = new WeakMap();
-function pcState(out) {
-    let state = pcResponseStates.get(out);
-    if (!state) { state = { text: new Map(), reasoning: new Map(), baseText: out.text, baseReasoning: out.reasoning }; pcResponseStates.set(out, state); }
-    return state;
-}
-function pcKey(data, kind) {
-    const index = Number.isInteger(data.output_index) ? data.output_index : (data.item_id || 0);
-    const part = kind === 'reasoning' ? (data.summary_index ?? data.content_index ?? 0) : (data.content_index ?? 0);
-    return JSON.stringify([index, part]);
-}
-function pcPut(out, kind, data, value, snapshot = false) {
-    if (typeof value !== 'string' || !value) return;
-    const state = pcState(out), parts = state[kind], key = pcKey(data, kind);
-    const old = parts.get(key) || '';
-    if (!snapshot) parts.set(key, old + value);
-    else if (!old || value.startsWith(old)) parts.set(key, value);
-    // A final snapshot is not another delta. Never duplicate or discard already received text.
-    const ordered = [...parts.entries()].sort(([a], [b]) => {
-        const x = JSON.parse(a), y = JSON.parse(b);
-        return (typeof x[0] === 'number' && typeof y[0] === 'number' ? x[0]-y[0] : 0) || Number(x[1])-Number(y[1]);
-    });
-    out[kind] = (kind === 'text' ? state.baseText : state.baseReasoning) + ordered.map(([,v]) => v).join('');
-}
-function pcSnapshot(data, out) {
-    if (!Array.isArray(data?.output)) return;
-    for (const [output_index, item] of data.output.entries()) {
-        if (item?.type === 'message') {
-            for (const [content_index, part] of (Array.isArray(item.content) ? item.content : []).entries()) {
-                if (part?.type === 'output_text') pcPut(out, 'text', {output_index, content_index}, part.text, true);
-                else if (part?.type === 'refusal') pcPut(out, 'text', {output_index, content_index}, part.refusal, true);
-            }
-        } else if (item?.type === 'reasoning') {
-            for (const [summary_index, part] of (Array.isArray(item.summary) ? item.summary : []).entries()) {
-                if (part?.type === 'summary_text') pcPut(out, 'reasoning', {output_index, summary_index}, part.text, true);
-            }
-        }
-    }
-}
-function pick(data, out) {
-    if (!data || typeof data !== 'object') return;
-    const type = String(data.type || '');
-    if (type.startsWith('response.')) {
-        if (type === 'response.output_text.delta' || type === 'response.refusal.delta') pcPut(out, 'text', data, data.delta);
-        else if (type === 'response.output_text.done') pcPut(out, 'text', data, data.text, true);
-        else if (type === 'response.refusal.done') pcPut(out, 'text', data, data.refusal, true);
-        else if (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta') pcPut(out, 'reasoning', data, data.delta);
-        else if (type === 'response.reasoning_summary_text.done' || type === 'response.reasoning_text.done') pcPut(out, 'reasoning', data, data.text, true);
-        else if (type === 'response.completed' || type === 'response.incomplete') pcSnapshot(data.response, out);
-        else if (type === 'response.output_item.done' && data.item) {
-            const item = data.item, output_index = data.output_index ?? 0;
-            if (item.type === 'message') for (const [content_index, part] of (Array.isArray(item.content) ? item.content : []).entries()) {
-                if (part?.type === 'output_text') pcPut(out, 'text', {output_index,content_index}, part.text, true);
-                else if (part?.type === 'refusal') pcPut(out, 'text', {output_index,content_index}, part.refusal, true);
-            }
-        }
-        return; // Lifecycle/tool argument events must never become visible prose.
-    }
-    if (Array.isArray(data.output) && (data.object === 'response' || data.output.some(x => x?.type === 'message' || x?.type === 'reasoning'))) { pcSnapshot(data, out); return; }
-    pickLegacy(data, out);
-}
-function pcSseLine(state, line, end = false) {
-    state.frame ||= [];
-    const dispatch = () => {
-        const lines = state.frame; state.frame = [];
-        if (!lines.length) return;
-        const payload = lines.join('\n').trim();
-        if (!payload || payload === '[DONE]') return;
-        let data;
-        try { data = JSON.parse(payload); } catch {
-            // Some compatible servers omit blank separators. Handle independent JSON lines.
-            for (const p of lines) { try { pick(JSON.parse(p), state.out); } catch { /* malformed */ } }
-            return;
-        }
-        pick(data, state.out);
-    };
-    if (line.startsWith('data:')) state.frame.push(line.slice(5).replace(/^ /,''));
-    else if (!line.trim()) dispatch();
-    if (end) dispatch();
-}
 function parseBody(body) {
     const out = { text: '', reasoning: '' };
     if (/^\s*[[{"]/.test(body)) {
-        try { const data = JSON.parse(body); if (typeof data === 'string') out.text = data; else pick(data, out); return out; } catch { /* SSE fallback */ }
+        try { const data = JSON.parse(body); if (typeof data === 'string') out.text = data; else pick(data, out); return out; } catch { /* 可能是被截断的流 */ }
     }
-    const state = { out };
-    for (const line of body.split(/\r?\n/)) pcSseLine(state, line);
-    pcSseLine(state, '', true);
+    for (const line of body.split(/\r?\n/)) {
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        try { pick(JSON.parse(payload), out); } catch { /* 不完整的最后一行 */ }
+    }
     return out;
 }
-function pcNoBody(job, got) {
-    return job.status !== 'running' && !!job.head && job.head.status >= 200 && job.head.status < 300 && !job.failure && !String(got.text || '').trim();
-}
-
 // 同时带上各家接口的字段，酒馆按当前接口类型取其中一种。
 function reencode({ text, reasoning }, stream) {
     if (!stream) {
@@ -235,9 +152,11 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     let profile = null;
     // 并行开关：关闭时本扩展不接管任何请求、不建会话、不动草稿和滚动，就是普通聊天。
     const isOn = () => settings.parallelEnabled === true;
-    const hasGlobalStopExtension = () => {
+    // Observation only: never change the other extension or its event handlers.
+    const globalStopConflict = () => {
         try { return host.__twintailPlugin_loaded__ === true || !!host.__twintailPlugin__; } catch { return false; }
     };
+    const netTrace = { tracked: 0, replayed: 0, lastRequestAt: 0 };
     let switchingSince = 0;
     let fullLoggedFor = null;
     let building = null;          // 原生生成已开始、请求尚未发出
@@ -409,7 +328,12 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             return job.parsed;
         }
         const state = job.previewState ||= { decoder: new TextDecoder(), index: 0, pending: '', out: { text: '', reasoning: '' } };
-        const consume = line => pcSseLine(state, line);
+        const consume = line => {
+            if (!line.startsWith('data:')) return;
+            const payload = line.slice(5).trim();
+            if (!payload || payload === '[DONE]') return;
+            try { pick(JSON.parse(payload), state.out); } catch { /* incomplete/malformed event */ }
+        };
         while (state.index < job.chunks.length) {
             state.pending += state.decoder.decode(job.chunks[state.index++], { stream: true });
             // 按偏移扫描，最后只切一次，避免大块数据时反复复制字符串造成卡顿。
@@ -421,7 +345,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             if (start) state.pending = state.pending.slice(start);
         }
         if (job.status !== 'running' && !state.flushed) {
-            state.pending += state.decoder.decode(); consume(state.pending.replace(/\r$/, '')); pcSseLine(state, '', true); state.pending = ''; state.flushed = true;
+            state.pending += state.decoder.decode(); consume(state.pending); state.pending = ''; state.flushed = true;
         }
         if (job.status !== 'running' && !state.out.text && !state.out.reasoning) {
             const body = bodyText(job);
@@ -433,8 +357,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     function jobError(job) {
         if (!job || job.status === 'running') return null;
         if (job.failure) return String(job.failure.message || job.failure).slice(0, 160) || '请求失败';
+        if (job.truncated && !job.keepPartial) return '响应中断，已保留接收到的部分';
         if (job.head?.status >= 400) return `HTTP ${job.head.status}`;
-        if (job.truncated) return '响应传输中断，已接收部分保留';
         if (job.errorChecked === job.bytes) return job.errorText;
         let text = null;
         try {
@@ -448,7 +372,6 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             }
             if (!text && job.bytes > 0) { const got = parsed(job); if (!got.text && !got.reasoning) text = '接口没有返回内容'; }
         } catch { /* 解析不了就当作正常内容交给原生流程 */ }
-        if (!text && job.head && Array.isArray(job.chunks) && pcNoBody(job, parsed(job))) text = '未收到可显示正文，保留原始响应（可能为仅思考、工具调用或非文本响应）';
         job.errorChecked = job.bytes; job.errorText = text;
         return text;
     }
@@ -513,7 +436,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     }
     function drop(job, { abort = false } = {}) {
         if (abort && job.status === 'running') { job.status = 'stopped'; try { job.ac.abort(); } catch { /* already finished */ } }
-        releaseFront(job, 'drop');
+        releaseFront(job, "drop");
         jobs.delete(job.id);
         const session = sessions.get(job.key);
         if (session?.job === job) { session.job = null; session.unread = false; }
@@ -554,15 +477,14 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         notify(jobError(job) ? `${cardLabel(job.key, job.name)} 的后台生成失败，切回可查看原因。` : `${cardLabel(job.key, job.name)} 的回复已完成，可以切回查看。`);
     }
     function pump(job, request) {
-        job.pumpState = 'awaiting-headers';
+        job.pumpState = "waiting";
         request.then(async response => {
-            job.pumpState = 'reading'; job.headersAt = Date.now();
+            job.pumpState = "reading";
             job.head = { status: response.status, statusText: response.statusText, type: response.headers.get('content-type') || 'application/json' };
             job.onHead?.();
             const add = value => {
                 if (!value?.byteLength || job.status !== 'running') return;
-                job.chunks.push(value); job.bytes += value.byteLength;
-                job.lastByteAt = Date.now(); job.firstByteAt ||= job.lastByteAt;
+                job.chunks.push(value); job.bytes += value.byteLength; job.lastByteAt = Date.now();
                 if (job.front) { try { job.front.enqueue(value.slice()); } catch { job.front = null; } }
             };
             if (NULL_BODY.includes(response.status)) { /* no body */ }
@@ -570,8 +492,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 const reader = response.body.getReader();
                 for (;;) { const { done, value } = await reader.read(); if (done) break; add(value); }
             } else add(new Uint8Array(await response.arrayBuffer()));
-            job.pumpState = 'eof'; finish(job);
-        }).catch(error => { job.pumpState = 'read-error'; job.pumpError = String(error?.name || 'Error'); finish(job, error); });
+            job.pumpState = "eof"; finish(job);
+        }).catch(error => { job.pumpState = "error"; finish(job, error); });
     }
     function buildResponse(job, bytes = null) {
         const head = job.head;
@@ -590,9 +512,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         return new host.Response(body, init);
     }
     // 交给酒馆的那一端：它的中止信号只在“不是转入后台”时才真正取消网络请求。
-    // PC_STREAM_R2: an attachment owns only its own signal and front stream.
-    function releaseFront(job, reason, abortFront = true) {
-        if (job.frontLease) job.frontLease.release(reason, abortFront);
+    function releaseFront(job, reason) {
+        job.frontLease?.release(reason);
     }
     function serve(job, signal, makeResponse) {
         releaseFront(job, 'replace');
@@ -601,49 +522,46 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             const abortError = () => new host.DOMException('The operation was aborted.', 'AbortError');
             const lease = { release };
             job.frontLease = lease;
-            job.attachEpoch = (job.attachEpoch || 0) + 1;
+            job.epoch = (job.epoch || 0) + 1;
             const owns = () => active && job.frontLease === lease;
-            function release(reason, abortFront = true) {
-                if (!active) return;
+            function release(reason) {
+                if (!owns()) return;
                 active = false;
                 signal?.removeEventListener('abort', onAbort);
-                if (job.frontLease !== lease) return;
                 job.frontLease = null;
                 job.onHead = null; job.onFail = null;
                 const front = job.front; job.front = null;
-                if (abortFront) { try { front?.error(abortError()); } catch { /* already closed */ } }
+                try { front?.error(abortError()); } catch { /* already closed */ }
                 if (!settled) { settled = true; reject(abortError()); }
-                log('stream:release', { s: sid(job.key), epoch: job.attachEpoch, reason, status: job.status });
+                log('front:release', { s: sid(job.key), epoch: job.epoch, reason });
             }
             function onAbort() {
                 if (!owns()) return;
-                // A detach is not a user cancellation of the upstream request.
                 const userStop = job.attached && !job.detaching && !job.pendingDetach;
-                const replayStop = userStop && !!job.replaySig && job.status !== 'running' && !job.keepPartial && jobs.has(job.id);
                 release(userStop ? 'user-stop' : 'detach');
                 if (!userStop) return;
                 if (job.status === 'running') {
                     job.keepPartial = job.bytes > 0; job.awaitingNativeSave = job.keepPartial;
-                    job.status = 'stopped';
-                    try { job.ac.abort(); } catch { /* ignore */ }
+                    job.status = 'stopped'; try { job.ac.abort(); } catch { /* ignore */ }
                 }
+                const replayStop = !!job.replaySig && job.status !== 'running' && !job.keepPartial && jobs.has(job.id);
                 if (replayStop) keepStoppedReplay(job);
                 else later(() => { if (jobs.has(job.id) && job.status !== 'running' && !job.keepPartial) drop(job); }, 0);
             }
+            if (signal?.aborted) { onAbort(); return; }
+            signal?.addEventListener('abort', onAbort, { once: true });
             const deliver = () => {
                 if (!owns() || settled) return;
-                settled = true;
-                try { resolve(makeResponse()); } catch (error) { release('response-error'); reject(error); }
+                try { const response = makeResponse(); settled = true; resolve(response); }
+                catch (error) { settled = true; release('response-error'); reject(error); }
             };
             job.onFail = error => {
                 if (!owns() || settled) return;
                 settled = true; release('upstream-error'); reject(error);
             };
-            job.onHead = deliver;
-            if (signal?.aborted) { onAbort(); return; }
-            signal?.addEventListener('abort', onAbort, { once: true });
-            log('stream:attach', { s: sid(job.key), epoch: job.attachEpoch, bytes: job.bytes });
             if (job.failure && !job.head) { job.onFail(job.failure); return; }
+            job.onHead = deliver;
+            log('front:attach', { s: sid(job.key), epoch: job.epoch, bytes: job.bytes });
             if (job.head) deliver();
         });
     }
@@ -657,6 +575,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     function intercept(arm, input, init) {
         const signal = init?.signal || (typeof input === 'object' ? input.signal : null);
         const sig = signature(input, init);
+        netTrace[arm.replay ? 'replayed' : 'tracked']++; netTrace.lastRequestAt = Date.now();
         log(arm.replay ? 'fetch:replay' : 'fetch:track', { src: sig.src, stream: sig.stream, builtMs: building ? Date.now() - building.since : null });
         building = null;
         if (arm.replay) return replay(arm.replay, sig, signal);
@@ -774,16 +693,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     }
 
     const nativeFetch = host.fetch;
-    const streamFixHooks = { calls: 0, matched: 0, tracked: 0, replayed: 0, lastAt: 0, lastMatchAt: 0 };
-    function streamFixMode() {
-        try {
-            const mode = host.localStorage.getItem('parallel-tavern.streamfix.mode');
-            if (mode === 'live' || mode === 'finish') return mode;
-        } catch { /* unavailable storage */ }
-        return host.__TAURI__ || host.__TAURI_INTERNALS__ ? 'finish' : 'live';
-    }
     function parallelFetch(input, init) {
-        streamFixHooks.calls++; streamFixHooks.lastAt = Date.now();
         let saveKey = null, metaOnly = false;
         try {
             const url = new URL(typeof input === 'string' ? input : input?.url || String(input), host.location.href);
@@ -842,11 +752,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 const method = String(init?.method || input?.method || 'GET').toUpperCase();
                 match = Date.now() < arm.until && method === 'POST' && GEN_URL.test(new URL(url, host.location.href).pathname);
             } catch { /* 无法识别的请求原样放行 */ }
-            if (match) {
-                streamFixHooks.matched++; streamFixHooks.lastMatchAt = Date.now();
-                if (arm.replay) streamFixHooks.replayed++; else streamFixHooks.tracked++;
-                armed = null; return intercept(arm, input, init);
-            }
+            if (match) { armed = null; return intercept(arm, input, init); }
         }
         return nativeFetch.apply(host, arguments);
     }
@@ -906,7 +812,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         void waitFor(() => disposed || (!isGenerating() && !nativeStream() && nativeSaving?.() !== true), 15000)
             .then(ok => { if (ok && !disposed) void openSession(target); else if (!disposed) notify('生成收尾超时，请再点一次要打开的角色。'); });
     }
-    on(events.CHAT_CHANGED, () => { doc.getElementById('pt-mobile-preview')?.remove(); chatSeenAt = Date.now(); fgFinishedKey = null; gen = null; armed = null; building = null; syncCurrent(); log('chat:changed', { s: sid(curKey) }); if (isOn()) restoreReading(curKey);
+    on(events.CHAT_CHANGED, () => { chatSeenAt = Date.now(); fgFinishedKey = null; gen = null; armed = null; building = null; syncCurrent(); log('chat:changed', { s: sid(curKey) }); if (isOn()) restoreReading(curKey);
         const waiting = sessions.get(curKey)?.job;
         if (waiting?.bgWritten && Number.isInteger(waiting.bgIndex)) hidePending(waiting.bgIndex); else showPending();
         updateHandoff(); queueRender(); scheduleReattach(50); later(pumpBgWrites, 400);
@@ -926,9 +832,9 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     }
     async function detach(job) {
         if (!job.attached || job.detaching) return false;
-        if (job.status === 'running' && hasGlobalStopExtension()) {
-            log('compat:detach-blocked', { s: sid(job.key), reason: 'global-stop-extension' });
-            notify('检测到可能全局停止请求的扩展。请用多窗口独立页面并行；本次回复不会被强制停止。');
+        if (job.status === 'running' && globalStopConflict()) {
+            log('detach:global-stop-conflict', { s: sid(job.key) });
+            notify('检测到全局停止冲突，保留原回复，不强制切换。');
             return false;
         }
         job.detaching = true;
@@ -939,9 +845,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const onEnded = () => { ended = true; };
         emitter.on(events.GENERATION_ENDED, onEnded);
         try {
-            ctx().stopGeneration();
-            // Release an old reader even when the host never dispatches its abort event.
-            releaseFront(job, 'detach-explicit');
+            if (isGenerating() || isSwiping() || processor) ctx().stopGeneration();
+            releaseFront(job, 'detach');
             await waitFor(() => ended || (pressFlag() === false && !domGenerating()), 1200);
             if (disposed) return false;
             const idle = await waitFor(() => !isGenerating() && !isSwiping() && (!processor || nativeStream() !== processor) && nativeSaving?.() !== true, 8000);
@@ -1063,23 +968,9 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             job.bgWritten = false; showPending();
             if (!job.bytes) { log('reattach:stale-record', { s: sid(job.key) }); drop(job); render(); return; }
         }
-        // Android fallback: don't detach/replay the same unfinished stream repeatedly.
-        // It continues receiving in the background; finish()/announce() schedules writeback.
-        // Set localStorage parallel-tavern.streamfix.mode=live to test live reattachment.
-        if (job.status === 'running' && streamFixMode() === 'finish') {
-            if (!job.waitFinishLogged) {
-                job.waitFinishLogged = true;
-                log('stream:wait-background', { s: sid(job.key), bytes: job.bytes });
-                notify('后台请求继续接收，完成后自动写回；可在并行面板查看进度。');
-            }
-            queueRender(); return;
-        }
-        job.waitFinishLogged = false;
-        // R3: preserve incomplete or reasoning-only completed response for inspection.
-        if (job.status !== 'running' && (pcNoBody(job, parsed(job)) || job.truncated)) {
+        if (job.truncated && !job.keepPartial) {
             job.mismatch = true; session.unread = true; persist(); render();
-            notify('后台响应未完整结束或没有正文；原始记录已保留，不会自动重试。');
-            return;
+            notify('后台连接已中断，已保留响应；可复制或手动处理。'); return;
         }
         // 聊天刚加载完酒馆会做一两次“试算提示词”，避开它正在进行的时刻。
         if (Date.now() < dryActiveUntil && !canFastWrite(job)) { scheduleReattach(250); return; }
@@ -1087,10 +978,12 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         try {
             const quick = canFastWrite(job);
             if (!quick && host.fetch !== parallelFetch) {
-                job.mismatch = true; session.unread = true;
-                log('compat:replay-unverified', { s: sid(job.key), bytes: job.bytes });
-                persist(); notify('请求拦截链无法确认，已保留后台回复，不会自动重新生成。可在面板复制或手动写入。');
-                render(); return;
+                if (job.status === 'running') {
+                    log('reattach:wait-unverified', { s: sid(job.key) });
+                    return; // announce() schedules a new attempt on EOF.
+                }
+                job.mismatch = true; session.unread = true; persist(); render();
+                notify('无法确认请求拦截链，已保留回复，不自动重新生成。'); return;
             }
             // 快速写回不发请求，不必等预设恢复；需要重放请求时才等，保证接口一致。
             if (!quick) { try { await profile?.activate?.(); } catch { /* 配置恢复失败不阻止写回 */ } }
@@ -1148,9 +1041,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             if (quick && (mode === 'regenerate' || mode === 'normal') && await fastWrite(job)) { render(); return; }
             if (disposed || current().key !== job.key || session.job !== job || job.mismatch) return;
             if (host.fetch !== parallelFetch) {
-                job.mismatch = true; session.unread = true;
-                log('compat:replay-unverified', { s: sid(job.key), bytes: job.bytes });
-                persist(); notify('拦截链已变化，已保留结果，不自动发起请求。'); render(); return;
+                job.mismatch = true; session.unread = true; persist(); render();
+                notify('请求拦截链已变化，已保留回复。'); return;
             }
             const arm = replayArm = { job, draft: '', watch: null };
             const armedAt = Date.now();
@@ -1186,7 +1078,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     }
     async function fastWrite(job) {
         const got = parsed(job);
-        if (!String(got.text || '').trim()) return false;
+        if (!got.text && !got.reasoning) return false;
         const c = ctx(), before = c.chat.length;
         try {
             const clean = nativeClean(got.text, false), reasoning = nativeReasoning(got.reasoning);
@@ -1275,7 +1167,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     async function bgWrite(job, final) {
         if (!bgEligible(job, final)) return false;
         const got = parsed(job), length = got.text.length + got.reasoning.length;
-        if (!String(got.text || '').trim()) { if (final) job.bgSkip = true; return false; }
+        if (!length) { if (final) job.bgSkip = true; return false; }
         if (!final && length - (job.bgLength || 0) < 40) return false;
         bgActive++;
         try {
@@ -1453,7 +1345,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         }
         deferredSwitch = null;
         let originKey = null, draftNode = null, priorReadOnly = false;
-        switching = true; doc.getElementById('pt-mobile-preview')?.remove(); switchingSince = Date.now(); updateHandoff();
+        switching = true; switchingSince = Date.now(); updateHandoff();
         const known = target.chatId ? target.avatar + '\n' + target.chatId : [...sessions.keys()].find(key => key.startsWith(target.avatar + '\n'));
         log('switch:start', { to: known ? sid(known) : 'new', chat: !!target.chatId, ...genState() });
         try {
@@ -1496,10 +1388,10 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 await waitFor(() => !!foregroundJob() || !isGenerating() || !building, 30000, 100);
                 log('switch:wait-over', genState());
             }
-            if (isGenerating() && hasGlobalStopExtension()) {
+            if (isGenerating() && globalStopConflict()) {
                 deferredSwitch = { target, fromKey: curKey };
-                log('compat:switch-deferred', { reason: 'global-stop-extension', ...genState() });
-                notify('当前低内存模式与已加载扩展的全局停止机制冲突。保留本次生成，结束后切换。需要同时生成，请在扩展设置选择多窗口独立页面。');
+                log('switch:global-stop-deferred', genState());
+                notify('检测到全局停止冲突，当前回复结束后自动切换；不会修改其他插件。');
                 panelOpen = false; pickerOpen = false; render(); return;
             }
             if (isGenerating() || foregroundJob()?.pendingDetach) {
@@ -1702,12 +1594,11 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             mainApi: (() => { try { return ctx().mainApi; } catch { return null; } })(),
             group: !!current().group, current: sid(curKey),
             state: { ...genState(), switching, switchingForMs: switching ? Date.now() - switchingSince : 0, reattachBusy, replayArmed: !!replayArm, fetchArmed: !!armed, parallelOn: isOn(), fetchHooked: host.fetch === parallelFetch, hasPromptEvent: !!events.GENERATE_AFTER_DATA, launcherSide, panelOpen, drafts: drafts.size },
-            mobileCompatibility: { globalStopExtension: hasGlobalStopExtension(), replayRequiresVerifiedOuterHook: true },
-            streamFix: { mode: streamFixMode(), hookInstallOK: fetchHooked, outermost: host.fetch === parallelFetch, ...streamFixHooks },
+            streamDiagnostics: { ...netTrace, outermost: host.fetch === parallelFetch, globalStopConflict: globalStopConflict() },
             replyStorage: { ...storageStatus },
             backgroundWrite: { enabled: settings.backgroundWrite !== false, progress: settings.backgroundProgress === true, blocked: bgBlocked, active: bgActive, fast: canFastWrite({ type: 'normal', status: 'done' }) },
             sessions: [...sessions.values()].map(s => ({ s: sid(s.key), here: s.key === curKey, unread: s.unread,
-                job: s.job ? { type: s.job.type, status: s.job.status, attached: s.job.attached, detaching: s.job.detaching, http: s.job.head?.status ?? null, bytes: s.job.bytes, stream: { pump: s.job.pumpState || null, error: s.job.pumpError || null, epoch: s.job.attachEpoch || 0, hasFront: !!s.job.front, chunks: s.job.chunks.length, lastByteAgoMs: s.job.lastByteAt ? Date.now() - s.job.lastByteAt : null, upstreamAborted: !!s.job.ac?.signal?.aborted, waitingForFinish: !!s.job.waitFinishLogged }, created: s.job.created, mismatch: !!s.job.mismatch } : null })),
+                job: s.job ? { type: s.job.type, status: s.job.status, attached: s.job.attached, detaching: s.job.detaching, http: s.job.head?.status ?? null, bytes: s.job.bytes, epoch: s.job.epoch || 0, pump: s.job.pumpState || null, lastByteAgoMs: s.job.lastByteAt ? Date.now() - s.job.lastByteAt : null, upstreamAborted: !!s.job.ac?.signal.aborted, created: s.job.created, mismatch: !!s.job.mismatch } : null })),
             errors, log: logs.map(entry => entry.length > 2 ? `${entry[0]} ${entry[1]} ${JSON.stringify(entry[2])}` : `${entry[0]} ${entry[1]}`),
         };
     }
@@ -2266,17 +2157,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             sound.setAttribute('role', 'switch'); sound.setAttribute('aria-checked', String(soundEnabled));
             const tips = element('details');
             tips.append(element('summary', '', '使用说明'), element('p', 'pt-muted', '发出消息后，从这里切到别的对话，原来的回复会在后台继续接收；切回时自动写入聊天。最多 3 个会话同时生成。刷新或退出页面会中断还没收完的回复，已收完但没写回的会保留。群聊与扩展自己发起的请求不转入后台。'));
-            const resumeMode = button('接回方式：' + (streamFixMode() === 'finish' ? '收完再写回' : '实时接回'), () => {
-                if (switching || reattachBusy || replayArm || [...jobs.values()].some(j => j.status === 'running')) {
-                    notify('请等待当前生成任务结束后再切换接回方式。'); return;
-                }
-                const next = streamFixMode() === 'finish' ? 'live' : 'finish';
-                try { host.localStorage.setItem('parallel-tavern.streamfix.mode', next); }
-                catch { notify('无法保存接回方式。'); return; }
-                notify(next === 'finish' ? '已设为后台收完再写回（避免反复接回）。' : '已设为实时接回（可测试修复后的流式切换）。');
-                render();
-            }, '切换实时接回与收完再写回');
-            menu.append(theme, sound, resumeMode, button('复制诊断', () => void exportDiagnostics()), tips); panel.insertBefore(menu, footer);
+            menu.append(theme, sound, button('复制诊断', () => void exportDiagnostics()), tips); panel.insertBefore(menu, footer);
         }
     }
     function refreshLive() {
@@ -2302,39 +2183,6 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             if (snippet && snippet.dataset.mark !== mark) { snippet.dataset.mark = mark; const text = preview(session).replace(/\s+/g, ' ') || '点击进入对话'; if (snippet.textContent !== text) snippet.textContent = text; }
         }
     }
-    // Local preview, read-only; never inserts a chat message or calls generation APIs.
-    let mobilePreviewNode = null, mobilePreviewJob = null, mobilePreviewStamp = '';
-    function removeMobilePreview() {
-        mobilePreviewNode?.remove(); mobilePreviewNode = null; mobilePreviewJob = null; mobilePreviewStamp = '';
-    }
-    function updateMobilePreview() {
-        if (disposed || doc.hidden) return;
-        const data = host[KEY]?.mobilePreview?.();
-        if (!data || data.mode !== 'finish') { removeMobilePreview(); return; }
-        if (!mobilePreviewNode?.isConnected || mobilePreviewJob !== data.id) {
-            removeMobilePreview(); mobilePreviewJob = data.id;
-            const root = element('section', 'pt-mobile-preview'); root.id = 'pt-mobile-preview';
-            const title = element('summary', '', '后台实时预览');
-            const details = element('details'); details.open = true;
-            const info = element('div', 'pt-mobile-preview-meta');
-            const thinking = element('details'); thinking.append(element('summary', '', '思考内容'), element('pre', 'pt-mobile-preview-reasoning'));
-            details.append(title, info, thinking, element('pre', 'pt-mobile-preview-text'));
-            root.append(details); doc.body.append(root); mobilePreviewNode = root;
-        }
-        const status = data.mismatch || data.truncated ? '回复待处理' : data.aborted ? '请求已中止' : data.status === 'running' ? '后台接收中' : '已结束，等待写回';
-        const age = data.lastByteAgoMs == null ? '等待数据' : Math.floor(data.lastByteAgoMs / 1000) + ' 秒未收到新字节';
-        mobilePreviewNode.querySelector('.pt-mobile-preview-meta').textContent = `${status} · ${(data.bytes / 1024).toFixed(1)} KB · 思考 ${data.reasoningLength} 字 / 正文 ${data.textLength} 字 · ${age}`;
-        const stamp = JSON.stringify([data.bytes, data.status, data.textLength, data.reasoningLength, data.truncated, data.mismatch]);
-        if (stamp === mobilePreviewStamp) return;
-        mobilePreviewStamp = stamp;
-        for (const [sel, value, len] of [['.pt-mobile-preview-reasoning', data.reasoning, data.reasoningLength], ['.pt-mobile-preview-text', data.text, data.textLength]]) {
-            const node = mobilePreviewNode.querySelector(sel), atEnd = node.scrollHeight - node.scrollTop - node.clientHeight < 32;
-            node.textContent = (len > value.length ? '…（仅显示末尾）\n' : '') + (value || (sel.endsWith('-text') ? '等待正文；不会重新发起请求。' : ''));
-            if (atEnd) node.scrollTop = node.scrollHeight;
-        }
-    }
-    const previewTimer = host.setInterval(updateMobilePreview, 750);
-    teardown.push(() => { host.clearInterval(previewTimer); removeMobilePreview(); });
     const liveTimer = host.setInterval(refreshLive, 1000);
     teardown.push(() => host.clearInterval(liveTimer));
 
@@ -2481,7 +2329,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             log('send:blocked-pending-reply', { s: sid(job.key), replay: !!replayArm, mismatch: !!job.mismatch });
             if (!job.mismatch) {
                 scheduleReattach(50);
-                notify(job.status === 'running' && streamFixMode() === 'finish' ? '该会话仍在后台接收，完成后自动写回；可以继续切换其他会话。' : '这份聊天的后台回复正在接回，请稍后再发送；仍可切换其他会话。');
+                notify('这份聊天的后台回复正在接回，请稍后再发送；仍可切换其他会话。');
             } else notify('这份聊天的后台回复尚未处理，请先写入或丢弃；也可先复制备份，仍可切换其他会话。');
             return;
         }
@@ -2526,18 +2374,6 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         setEnabled,
         isEnabled: isOn,
         dispose,
-        mobilePreview() {
-            if (disposed || !isOn() || switching || current().key !== curKey) return null;
-            const job = sessions.get(curKey)?.job;
-            if (!job || job.key !== curKey || job.attached || job.detaching || job.bgWritten || job.pendingDetach) return null;
-            const got = parsed(job);
-            return { id: job.id, status: job.status, mode: streamFixMode(), bytes: job.bytes,
-                text: String(got.text || '').slice(-24000), reasoning: String(got.reasoning || '').slice(-16000),
-                textLength: String(got.text || '').length, reasoningLength: String(got.reasoning || '').length,
-                lastByteAgoMs: job.lastByteAt ? Date.now() - job.lastByteAt : null,
-                sinceMs: Date.now() - (job.startedAt || Date.now()), pump: job.pumpState || null,
-                aborted: !!job.ac?.signal?.aborted, mismatch: !!job.mismatch, truncated: !!job.truncated };
-        },
         exportDiagnostics, diagnosticReport,
         getActiveWindow: () => host,
         diagnostics: () => ({ version: VERSION, current: curKey, readings: [...readings].map(([k, v]) => [k.slice(0, 24), v]), restoring: restoringUntil > Date.now(), generating: isGenerating(), armed: !!armed, replay: !!replayArm,

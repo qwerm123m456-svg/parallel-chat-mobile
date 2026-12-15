@@ -9,13 +9,12 @@ const KEY = 'parallel_tavern';
 const CONTROLLER = '__PARALLEL_TAVERN_V2__';
 const nativeProxyModules = new WeakMap();
 const profileInstances = new WeakMap();
-const VERSION = '0.7.11-mobile.1';
+const VERSION = '0.7.12';
 
 function chooseRuntimeMode(settings) {
     if (['multi-window', 'low-memory'].includes(settings.runtimeMode)) return settings.runtimeMode;
     if (['parallelEnabled', 'backgroundWrite', 'backgroundProgress'].some(key => Object.hasOwn(settings, key))) return 'low-memory';
-    const android = /Android/i.test(window.navigator?.userAgent || '');
-    return android || Object.keys(settings).length ? 'multi-window' : 'low-memory';
+    return Object.keys(settings).length ? 'multi-window' : 'low-memory';
 }
 
 function getNativeProxySettings(win) {
@@ -142,9 +141,7 @@ async function initialize() {
                 <div style="margin:4px 0">当前运行：<b>${runningMode === 'low-memory' ? '低内存 · 单页面' : '多窗口 · 独立页面'}</b></div>
                 <select id="pt-extension-mode" class="text_pole"><option value="low-memory">低内存 · 单页面</option><option value="multi-window">多窗口 · 独立页面</option></select>
                 <div id="pt-extension-mode-hint" role="status" style="display:none;margin-top:6px;padding:4px 8px;border-radius:6px;background:rgba(230,170,60,.2);font-weight:bold">⚠ 已选择新模式，点击下方「安全刷新应用模式」后生效</div>
-                <small>手机版推荐多窗口：切换时不会调用停止生成。低内存模式遇到全局停止扩展会保护正在生成的回复，延后切换。现有设置不会自动改变。</small>
-                <div class="pt-extension-actions"><button type="button" class="menu_button" id="pt-mobile-recommended">选用手机版推荐模式（多窗口）</button></div>
-                <small id="pt-mobile-compat-status" role="status" style="display:block;overflow-wrap:anywhere"></small>
+                <small>选择后下次刷新生效。低内存适合苹果及内存有限设备；多窗口保留独立页面。切换选择不会中断当前任务。</small>
                 <div class="pt-extension-actions"><button type="button" class="menu_button" id="pt-extension-reload">安全刷新应用模式</button></div>
                 <small id="pt-extension-reload-status" role="status" aria-live="polite" style="display:block;font-weight:bold"></small>
                 </div>
@@ -224,20 +221,6 @@ async function initialize() {
         root.querySelector('#pt-extension-mode-hint').style.display = mode.value === runningMode ? 'none' : '';
         status.textContent = '模式选择已保存。当前模式继续运行，空闲且无草稿时可刷新生效。';
     });
-    const mobileStatus = root.querySelector('#pt-mobile-compat-status');
-    const updateCompat = () => {
-        let globalStop = false;
-        try { globalStop = owner.__twintailPlugin_loaded__ === true || !!owner.__twintailPlugin__; } catch {}
-        mobileStatus.textContent = globalStop
-            ? '检测到双马尾运行标记：低内存切换可能触发其全局停止。推荐独立窗口，不修改双马尾。'
-            : '未检测到双马尾运行标记（不代表所有扩展均兼容）。建议在实际生成时复制诊断。';
-    };
-    root.querySelector('#pt-mobile-recommended').addEventListener('click', () => {
-        mode.value = 'multi-window'; mode.dispatchEvent(new window.Event('change', { bubbles: true }));
-        updateCompat();
-    });
-    root.querySelector('.inline-drawer-toggle').addEventListener('click', updateCompat);
-    updateCompat();
     const reload = root.querySelector('#pt-extension-reload');
     // 结果显示在按钮正下方；原先写在面板最底部，点了像没反应。
     const reloadStatus = root.querySelector('#pt-extension-reload-status');

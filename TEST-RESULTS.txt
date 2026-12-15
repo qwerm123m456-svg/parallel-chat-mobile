@@ -1,11 +1,3 @@
-Syntax PASS character-profiles.js
-Syntax PASS index.js
-Syntax PASS qr-compat.js
-Syntax PASS runtime-low-memory.js
-Syntax PASS runtime.js
-Syntax PASS shared-host-adapter.js
-Syntax PASS shared-mode.js
-Syntax PASS shared-task-engine.js
 PASS 2: detach without signal leaves upstream running
 PASS 3: buffered chunks + subsequent live data after reattach
 PASS 4: stale signal cannot abort new attachment
@@ -15,36 +7,19 @@ PASS 7: stale callbacks cannot settle new attachment
 PASS 8: pending detach is isolated
 PASS 9: stopping replay keeps completed response
 PASS 10: stop before first byte drops empty job
-PASS Chat Completions reasoning and text
-PASS Responses text and reasoning are separate
-PASS completed snapshot does not duplicate deltas
-PASS non-stream response
-PASS terminal snapshot only
-PASS multiple output items and content parts
-PASS tool arguments are not prose
-PASS normal refusal remains visible
-PASS only reasoning is detected after completion
-PASS SSE multiline JSON and CRLF
-PASS unterminated final frame
-PASS compatibility missing separators
-PASS incremental frames remain separate
-PASS detached live preview shows only current job
-PASS switching hides preview
-PASS new chat has its own preview
-PASS mismatched identity rejected
-PASS attached and pending-detach jobs hidden
-PASS completed/truncated retained for diagnostics
-PASS preview bounds without corrupting length
-PASS disabled extension hides preview
-8 new preview tests passed
-PASS new Android setup selects independent windows
-PASS existing explicit low-memory settings preserved
-PASS legacy low-memory settings preserved
-PASS desktop fresh install retains upstream default
-PASS global stop plugin detection true when loaded
-PASS plugin API detection
-PASS no observed global stop extension
-PASS known conflict defers switching without stopping generation
-PASS independent window switch has no stop or abort calls
-PASS uncertain replay ownership guarded before native trigger
-10 compatibility tests passed (mode and isolated guards; not a real mobile host)
+PASS conflict marker {}
+PASS conflict marker {"__twintailPlugin_loaded__":true}
+PASS conflict marker {"__twintailPlugin__":{}}
+PASS conflict defers switch without native stop
+PASS no conflict permits normal switch path
+PASS unverified replay running
+PASS unverified replay done
+7 guard tests passed
+Syntax PASS character-profiles.js
+Syntax PASS index.js
+Syntax PASS qr-compat.js
+Syntax PASS runtime-low-memory.js
+Syntax PASS runtime.js
+Syntax PASS shared-host-adapter.js
+Syntax PASS shared-mode.js
+Syntax PASS shared-task-engine.js
