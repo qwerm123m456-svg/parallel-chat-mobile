@@ -1,3 +1,11 @@
+Syntax PASS character-profiles.js
+Syntax PASS index.js
+Syntax PASS qr-compat.js
+Syntax PASS runtime-low-memory.js
+Syntax PASS runtime.js
+Syntax PASS shared-host-adapter.js
+Syntax PASS shared-mode.js
+Syntax PASS shared-task-engine.js
 PASS 2: detach without signal leaves upstream running
 PASS 3: buffered chunks + subsequent live data after reattach
 PASS 4: stale signal cannot abort new attachment
@@ -15,11 +23,16 @@ PASS no conflict permits normal switch path
 PASS unverified replay running
 PASS unverified replay done
 7 guard tests passed
-Syntax PASS character-profiles.js
-Syntax PASS index.js
-Syntax PASS qr-compat.js
-Syntax PASS runtime-low-memory.js
-Syntax PASS runtime.js
-Syntax PASS shared-host-adapter.js
-Syntax PASS shared-mode.js
-Syntax PASS shared-task-engine.js
+PASS unclaimed run defers while known conflict is active
+PASS only exact signal can be claimed
+PASS no protection for current foreground manual stop
+PASS detaching foreground is protected
+PASS A stays protected while B is active
+PASS adapter stop B cancels B and ordinary run, not detached A
+PASS explicit background abort is not blocked by ownership
+PASS removed job or completed job is not protected
+PASS capture matches exact same-origin generation and consumes arm once
+PASS already owned signal does not recapture
+PASS no conflict preserves original path
+PASS generation-ended reconciliation snapshot excludes protected jobs even after switch back
+12 ownership tests passed (simulated transport, not full host)
