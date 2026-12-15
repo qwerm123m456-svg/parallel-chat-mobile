@@ -1,11 +1,11 @@
-/* 并行对话 0.8.7 — 低内存单页面后台生成（基于 0.6.8-r7）。
+/* 并行对话 0.8.8 — 低内存单页面后台生成（基于 0.6.8-r7）。
  *
  * 不再为每个会话启动第二个酒馆页面（iframe）。切换对话时，只把正在进行的
  * 生成请求留在后台继续接收；切回该对话后，由酒馆原生流程把保存下来的响应
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.8.7';
+const VERSION = '0.8.8';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
@@ -282,12 +282,36 @@ function stoppedReplayIndex(job, chat, text, evidence) {
     const view = {...job, startedAt:evidence.startedAt, finishedAt:job.replayStoppedAt};
     return confirmedReplyIndex(view, chat, text);
 }
+// Native timestamps may be Date objects in memory and ISO strings in JSON.
+// Normalize only the lossless Date serialization; do not add a time tolerance,
+// coerce arbitrary values, or accept an invalid timestamp as proof.
+function persistedTimestamp(value) {
+    if (value == null) return null;
+    if (typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value))) return value;
+    if (typeof value !== 'object') return undefined;
+    try {
+        const time = Date.prototype.getTime.call(value);
+        return Number.isFinite(time) ? new Date(time).toISOString() : undefined;
+    } catch { return undefined; }
+}
+function samePersistedTimestamp(actual, expected) {
+    const a = persistedTimestamp(actual), b = persistedTimestamp(expected);
+    return a !== undefined && b !== undefined && a === b;
+}
+function stoppedReplaySnapshotDifferences(message, expected) {
+    if (!message || !expected) return ['missing_snapshot'];
+    const differences = [];
+    if (!snapshotStillMatches(message, expected)) differences.push('message_snapshot');
+    if (message.extra?.pt_job) differences.push('pending_task_marker');
+    if (message.extra?.pt_bg) differences.push('background_marker');
+    if (message.extra?.pt_commit_uncertain) differences.push('uncertain_commit_marker');
+    if (!samePersistedTimestamp(message.gen_started, expected.genStarted)) differences.push('gen_started');
+    if (!samePersistedTimestamp(message.gen_finished, expected.genFinished)) differences.push('gen_finished');
+    if (!samePersistedTimestamp(message.send_date, expected.sendDate)) differences.push('send_date');
+    return differences;
+}
 function stoppedReplaySnapshotMatches(message, expected) {
-    return snapshotStillMatches(message, expected)
-        && !message.extra?.pt_job && !message.extra?.pt_bg && !message.extra?.pt_commit_uncertain
-        && (message.gen_started ?? null) === expected.genStarted
-        && (message.gen_finished ?? null) === expected.genFinished
-        && (message.send_date ?? null) === expected.sendDate;
+    return stoppedReplaySnapshotDifferences(message, expected).length === 0;
 }
 
 function confirmedReplyIndex(job, chat, text) {
@@ -1113,7 +1137,13 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const data = await response.json();
         const saved = Array.isArray(data) ? data[expected.index + 1] : null;
         if (disposed || current().key !== key || !saved || saved.is_user || saved.is_system || !stableSwipeState(saved, expected.swipe !== null) || String(saved.mes ?? '') !== expected.text || (expected.swipeValues && (saved.swipes.length !== expected.swipeValues.length || expected.swipeValues.some((value, i) => saved.swipes[i] !== value))) || (expected.swipe !== null && Number(saved.swipe_id) !== expected.swipe) || (expected.receipt && saved.extra?.pt_finalized !== expected.receipt) || (expected.ended && saved.extra?.pt_ended !== expected.ended)) throw new Error('未确认回复已保存，原任务仍保留');
-        if (expected.stoppedReplay && !stoppedReplaySnapshotMatches(saved, expected)) throw new Error('接回后的持久化记录与原消息不一致');
+        if (expected.stoppedReplay) {
+            const differences = stoppedReplaySnapshotDifferences(saved, expected);
+            if (differences.length) {
+                log('save:readback-mismatch-fields', {s:sid(key), index:expected.index, fields:differences});
+                throw new Error('接回后的持久化记录与原消息不一致：' + differences.join(', '));
+            }
+        }
         log('save:readback-confirmed', {s:sid(key), index:expected.index});
     }
     function messageSnapshot(index, message) { if (!stableSwipeState(message)) throw new Error('回复分支尚不完整，不能确认保存'); return {index, text:message.mes, swipe:message.swipe_id == null ? null : message.swipe_id, swipeValues:Array.isArray(message.swipes) ? message.swipes.slice() : null, receipt:message.extra?.pt_finalized || null, ended:message.extra?.pt_ended || null}; }
@@ -1822,7 +1852,11 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const index = stoppedReplayIndex(job, c.chat, parsed(job).text, evidence);
         if (index < 0) return false;
         const message = c.chat[index];
-        const expected = {...messageSnapshot(index,message), stoppedReplay:true, genStarted:message.gen_started ?? null, genFinished:message.gen_finished ?? null, sendDate:message.send_date ?? null};
+        const expected = {...messageSnapshot(index,message), stoppedReplay:true, genStarted:persistedTimestamp(message.gen_started), genFinished:persistedTimestamp(message.gen_finished), sendDate:persistedTimestamp(message.send_date)};
+        if ([expected.genStarted, expected.genFinished, expected.sendDate].includes(undefined)) {
+            log('save:readback-invalid-timestamp', {s:sid(job.key),task:job.id,index});
+            return false;
+        }
         job.replayReviewAttempted = true;
         reattachBusy = true;
         try {
