@@ -1,11 +1,11 @@
-/* 并行对话 0.8.4 — 低内存单页面后台生成（基于 0.6.8-r7）。
+/* 并行对话 0.8.5 — 低内存单页面后台生成（基于 0.6.8-r7）。
  *
  * 不再为每个会话启动第二个酒馆页面（iframe）。切换对话时，只把正在进行的
  * 生成请求留在后台继续接收；切回该对话后，由酒馆原生流程把保存下来的响应
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.8.4';
+const VERSION = '0.8.5';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
@@ -114,6 +114,7 @@ function taskPhase(job) {
     if (job.detaching || job.pendingDetach) return 'detaching';
     if (job.commitUncertain) return 'commit_uncertain';
     if (job.status === 'running') return job.attached ? 'foreground_running' : 'background_running';
+    if (job.readbackPending) return 'readback_pending';
     if (job.saveFailed || job.awaitingNativeSave) return 'save_pending';
     if (job.failure || job.truncated || job.status === 'stopped') return 'failed';
     if (job.bgWritten) return 'postprocess_pending';
@@ -137,6 +138,7 @@ function recoveryReceiptIndex(job, chat, error) {
 function taskDisplayOutcome(job, error) {
     if (!job || job.status === 'running') return null;
     if (job.commitUncertain) return { state: 'error', code: 'commit_uncertain', label: '后处理结果待确认 · 禁止重复执行' };
+    if (job.readbackPending) return { state: 'error', code: 'readback_pending', label: '已有回复待核对 · 不重复写入' };
     if (job.saveFailed || job.awaitingNativeSave) return { state: 'error', code: 'save_pending', label: '聊天保存待确认 · 已保留任务' };
     if (job.status === 'stopped') return { state: 'idle', code: 'stopped', label: '已主动停止 · 可查看任务记录' };
     if (error) {
@@ -151,7 +153,7 @@ function taskDisplayOutcome(job, error) {
     return { state: 'done', code: 'response_ready', label: job.attached ? '响应已接收 · 等待原生保存确认' : '响应已接收 · 切回查看' };
 }
 function shouldShowPendingHandoff(job, error) {
-    return !!job && !job.mismatch && !job.commitUncertain && !job.saveFailed && !job.awaitingNativeSave
+    return !!job && !job.mismatch && !job.commitUncertain && !job.readbackPending && !job.saveFailed && !job.awaitingNativeSave
         && job.status !== 'stopped' && !error && (!job.attached || job.pendingDetach);
 }
 
@@ -205,6 +207,11 @@ function snapshotStillMatches(message, expected) {
         && (message.extra?.pt_ended || null) === expected.ended;
 }
 
+function preserveReadbackAfterSave(job) {
+    if (!job) return;
+    if (!job.readbackPending) job.saveFailed = false;
+    job.awaitingNativeSave = false;
+}
 function confirmedReplyIndex(job, chat, text) {
     if (!job || job.status !== 'done' || job.truncated || !text || !Array.isArray(chat)) return -1;
     const index = chat.length - 1, m = chat[index];
@@ -598,6 +605,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 delete job.body;
                 // Recovery records may be stale after a crash or failed localStorage write. Require identity reconciliation before any replay.
                 if (!job.bgWritten) job.mismatch = true;
+                if (job.readbackPending) job.saveFailed = true;
                 jobs.set(job.id, job);
                 sessions.set(job.key, { key: job.key, avatar: job.avatar, name: job.name, chatId: job.chatId, job, unread: true, touched: job.finishedAt || 0 });
             }
@@ -613,11 +621,12 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         flushPersist(); queueRender();
     }
     // 前台已接回、已收完且确认保存过的任务才算处理完；保存失败或等待保存的必须留着。
-    const handled = job => !job.commitUncertain && job.attached && !job.detaching && !job.pendingDetach && job.status !== 'running' && !!job.nativeEnded && !!job.nativeSaveConfirmed && !nativeSaveChains.has(job.key) && !nativeSaveFailures.has(job.key) && !job.saveFailed && !job.awaitingNativeSave;
+    const handled = job => !job.commitUncertain && !job.readbackPending && job.attached && !job.detaching && !job.pendingDetach && job.status !== 'running' && !!job.nativeEnded && !!job.nativeSaveConfirmed && !nativeSaveChains.has(job.key) && !nativeSaveFailures.has(job.key) && !job.saveFailed && !job.awaitingNativeSave;
     function settle() {
         if (isGenerating() || nativeStream() || nativeSaving?.() === true || reattachBusy || switching) return;
         for (const job of [...jobs.values()]) if (handled(job)) drop(job);
         const job = sessions.get(current().key)?.job;
+        if (job?.readbackPending) return;
         if (job?.attached && job.status !== 'running' && jobError(job) && recoveryReceiptIndex(job, ctx().chat, jobError(job)) < 0 && !job.detaching && !job.pendingDetach && !job.commitUncertain && !nativeSaveChains.has(job.key) && !nativeSaveFailures.has(job.key) && !job.saveFailed && !job.awaitingNativeSave) { job.attached = false; job.mismatch = true; persist(); queueRender(); return; }
         if (job?.attached && job.status !== 'running' && (recoveryReceiptIndex(job, ctx().chat, jobError(job)) >= 0 || job.nativeEnded || (job.finishedAt && Date.now() - job.finishedAt > 1200)) && !job.detaching && !job.pendingDetach && !job.commitUncertain && !nativeSaveChains.has(job.key) && !job.saveFailed && !job.awaitingNativeSave) {
             // A save not seen by this hook is not proof. Try normal reconciliation, without re-emitting events.
@@ -895,7 +904,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                         }
                         persist();
                     }
-                } else { nativeSaveFailures.delete(saveKey); if (job) { job.saveFailed = false; job.awaitingNativeSave = false; if (!metaOnly && completedAtSave) job.nativeSaveObserved = true; } }
+                } else { nativeSaveFailures.delete(saveKey); if (job) { preserveReadbackAfterSave(job); if (!metaOnly && completedAtSave) job.nativeSaveObserved = true; } }
             };
             const previous = nativeSaveChains.get(saveKey) || Promise.resolve();
             const request = previous.catch(() => {}).then(() => nativeFetch.call(host, input, init)).then(response => {
@@ -1014,13 +1023,14 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     async function saveCurrentChat(key, expected = null) {
         if (disposed || current().key !== key) throw new Error('聊天在保存前已改变');
         const owner = sessions.get(key)?.job || null;
+        if (owner?.readbackPending) throw new Error('已有回复待核对，不执行重复保存');
         await ctx().saveChat();
         while (nativeSaveChains.has(key)) await nativeSaveChains.get(key);
         if (nativeSaveFailures.has(key)) throw nativeSaveFailures.get(key);
         if (disposed || current().key !== key || !stillOwnsTask(sessions, key, owner)) throw new Error('聊天或任务在保存途中已改变');
         if (expected) await verifyChatMessage(key, expected);
         if (disposed || current().key !== key || !stillOwnsTask(sessions, key, owner)) throw new Error('聊天或任务在核对途中已改变');
-        if (owner) { owner.saveFailed = false; owner.awaitingNativeSave = false; }
+        preserveReadbackAfterSave(owner);
     }
     async function detach(job) {
         if (!job.attached || job.detaching) return false;
@@ -1126,6 +1136,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             finally { reattachBusy = false; showPending(); updateHandoff(); render(); }
             return;
         }
+        if (job.readbackPending) return;
         if (job.pendingDetach) {
             if (job.detaching || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true) { scheduleReattach(doc.hidden ? 800 : 150); return; }
             reattachBusy = true;
@@ -1712,7 +1723,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const retryReadback = arguments[1]?.retryReadback === true;
         if (disposed || current().key !== job.key || job.status === 'running' || job.detaching || job.pendingDetach || nativeSaveChains.has(job.key) || nativeSaveFailures.has(job.key) || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true) return false;
         const c = ctx(), error = jobError(job);
-        if (retryReadback && (!job.readbackPending || !job.saveFailed || !error)) return false;
+        if (job.readbackPending && !retryReadback) return false;
+        if (retryReadback && (!job.readbackPending || !error)) return false;
         if (error) {
             const recovered = recoveryReceiptIndex(job, c.chat, error);
             if (recovered < 0 || (!retryReadback && (job.receiptReadbackAttempted || job.saveFailed)) || job.awaitingNativeSave || reattachBusy) return false;
@@ -1764,10 +1776,30 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             job.saveFailed = true; persist(); logError('reply-reconcile', error); return true;
         } finally { reattachBusy = false; }
     }
+    function requestExistingReadback(job) {
+        const key = job?.key;
+        if (!key || disposed || current().key !== key || !stillOwnsTask(sessions, key, job) || !job.readbackPending) return;
+        if (manualSaveRetries.has(key)) return;
+        if (switching || reattachBusy || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true || nativeSaveChains.has(key)) {
+            notify('原生流程尚未结束，暂不核对已有记录。'); return;
+        }
+        const flight = singleFlight(manualSaveRetries, key, async () => {
+            if (disposed || current().key !== key || !stillOwnsTask(sessions, key, job) || switching || reattachBusy || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true) throw new Error('会话状态已改变');
+            await reconcileExisting(job, {retryReadback:true});
+            if (stillOwnsTask(sessions, key, job)) throw new Error('尚未确认已有回复的保存记录');
+        });
+        if (!flight.started) return;
+        notify('正在核对已有记录，不会重新生成或保存。');
+        void flight.promise.then(() => {
+            if (!disposed && current().key === key) { queueRender(); notify('已有回复核对完成。'); }
+        }, error => {
+            if (!disposed && current().key === key && stillOwnsTask(sessions, key, job)) notify('核对未完成，任务仍保留：' + shortError(error));
+        });
+    }
     // Failed/stale detached tasks may be acknowledged without modifying native chat or replaying a response.
     // Save an independent backup first. No eviction, no auto-send, no automatic retry.
     function archiveDetached(job) {
-        if (!job || job.commitUncertain || job.status === 'running' || job.attached || job.detaching || job.pendingDetach || job.bgWritten || job.bgQueued || bgActive || job.saveFailed || job.awaitingNativeSave || nativeSaveFailures.has(job.key) || nativeSaveChains.has(job.key) || current().key !== job.key || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true || !ctx().chat.length || doc.getElementById('curEditTextarea')?.offsetParent || markedIndex(job, 'pt_bg') >= 0 || markedIndex(job) >= 0) return false;
+        if (!job || job.commitUncertain || job.readbackPending || job.status === 'running' || job.attached || job.detaching || job.pendingDetach || job.bgWritten || job.bgQueued || bgActive || job.saveFailed || job.awaitingNativeSave || nativeSaveFailures.has(job.key) || nativeSaveChains.has(job.key) || current().key !== job.key || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true || !ctx().chat.length || doc.getElementById('curEditTextarea')?.offsetParent || markedIndex(job, 'pt_bg') >= 0 || markedIndex(job) >= 0) return false;
         try {
             const error = jobError(job);
             const key = error ? DIAGNOSTIC_ARCHIVE : ARCHIVE;
@@ -1786,7 +1818,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         let writtenIndex = -1;
         try {
             if (current().key !== job.key) { notify('请先切到这份聊天再写入。'); return; }
-            if (job.commitUncertain || jobError(job)) { notify('请求失败、未完成或上次提交结果不确定，不能重复写入。'); return; }
+            if (job.commitUncertain || job.readbackPending || jobError(job)) { notify('请求失败、未完成或上次提交结果不确定，不能重复写入。'); return; }
             if (await reconcileExisting(job)) return;
             if (isGenerating() || nativeStream() || nativeSaving?.() === true || job.pendingDetach) { notify('酒馆正在生成或处理回复，请等它结束再写入。'); return; }
             const c = ctx(), index = markedIndex(job), got = parsed(job), text = String(got.text || '').trim();
@@ -2243,6 +2275,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     function stateOf(session, detail = true) {
         const job = session.job, here = session.key === curKey;
         if (job?.commitUncertain) return { state: 'error', label: '后处理结果待确认 · 禁止重复执行' };
+        if (job?.readbackPending) return { state: 'error', label: '已有回复待核对 · 不重复写入' };
         if (job?.saveFailed || job?.awaitingNativeSave) return { state: 'error', label: '聊天保存待确认 · 已保留任务' };
         if (job?.status === 'running') {
             if (!detail) return { state: 'busy', busy: true, label: '' };
@@ -2391,6 +2424,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             if (controlsKey === session.key) {
                 const controls = element('div', 'pt-actions');
                 if (status.busy) controls.append(button('停止生成', () => stopSession(session)));
+                if (here && job?.readbackPending) controls.append(button('重新核对已有回复', () => requestExistingReadback(job)));
                 if (job && !job.attached && job.status !== 'running' && job.head && job.mismatch && here && !jobError(job) && markedIndex(job) >= 0) controls.append(button('直接写入原消息', () => void writeDirect(job)));
                 if (job && !job.attached && job.status !== 'running' && here && (job.mismatch || jobError(job))) controls.append((jobError(job) && job.bytes > 0 ? confirmButton('保留错误并释放（仅诊断）', '不会备份回复，再点确认', 'archive:' + session.key, () => { if (archiveDetached(job)) { notify('已保留诊断信息，未备份回复正文。'); render(); } })
                     : button(jobError(job) ? '保留错误并释放任务' : '保留未写入回复并释放任务（不会加入聊天）', () => { if (archiveDetached(job)) { notify('旧任务记录已保留，不再占用会话。'); render(); } })));
@@ -2578,6 +2612,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         }
         if (wantsGeneration && !nativeReplayClick && manualSaveRetries.has(current().key)) { event.preventDefault(); event.stopImmediatePropagation(); log('send:manual-save-in-flight', {s:sid(current().key)}); return; }
         if (wantsGeneration && !nativeReplayClick && job?.commitUncertain) { event.preventDefault(); event.stopImmediatePropagation(); notify('上次消息后处理结果尚未确认，已保留回复，避免重复处理。'); return; }
+        if (wantsGeneration && !nativeReplayClick && job?.readbackPending) { event.preventDefault(); event.stopImmediatePropagation(); requestExistingReadback(job); return; }
         if (wantsGeneration && !nativeReplayClick && (nativeSaveFailures.has(current().key) || job?.saveFailed || job?.awaitingNativeSave)) {
             event.preventDefault(); event.stopImmediatePropagation();
             const key = current().key, owner = job;
@@ -2589,15 +2624,10 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 if (disposed || current().key !== key || !stillOwnsTask(sessions, key, owner)
                     || switching || reattachBusy || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true)
                     throw new Error('聊天状态已改变，未执行保存重试');
-                if (owner?.readbackPending) {
-                    await reconcileExisting(owner, { retryReadback:true });
-                    if (stillOwnsTask(sessions, key, owner)) throw new Error('尚未确认已有回复的保存记录');
-                    return;
-                }
                 await saveCurrentChat(key);
             });
             if (retry.started) {
-                notify(owner?.readbackPending ? '正在重新核对已有记录；不会写入聊天或调用模型。' : '正在重试保存；不会重新调用模型。');
+                notify('正在重试保存；不会重新调用模型。');
                 void retry.promise.then(() => {
                     if (!disposed && current().key === key && stillOwnsTask(sessions, key, owner)) { settle(); scheduleReattach(50); queueRender(); }
                 }, error => { if (!disposed && current().key === key && stillOwnsTask(sessions, key, owner)) notify('保存重试失败，回复已保留：' + shortError(error)); });
