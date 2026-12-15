@@ -1,11 +1,11 @@
-/* 并行对话 0.8.3 — 低内存单页面后台生成（基于 0.6.8-r7）。
+/* 并行对话 0.8.4 — 低内存单页面后台生成（基于 0.6.8-r7）。
  *
  * 不再为每个会话启动第二个酒馆页面（iframe）。切换对话时，只把正在进行的
  * 生成请求留在后台继续接收；切回该对话后，由酒馆原生流程把保存下来的响应
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.8.3';
+const VERSION = '0.8.4';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
@@ -570,7 +570,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 if (size + body.length > STORE_LIMIT) { omitted++; continue; }
                 size += body.length;
                 list.push({ id: job.id, key: job.key, avatar: job.avatar, name: job.name, chatId: job.chatId, type: job.type, sig: job.sig,
-                    head: job.head || {status: 0, type: 'application/json'}, commitUncertain: !!job.commitUncertain, status: job.status, created: job.created, mismatch: !!job.mismatch, failure: job.failure ? { message: String(job.failure.message || job.failure).slice(0,160) } : null, saveFailed: !!job.saveFailed, awaitingNativeSave: !!job.awaitingNativeSave, baseLength: job.baseLength, cont: job.bgWritten ? null : job.cont, regenOld: job.regenOld, swipeIndex: job.swipeIndex, finishedAt: job.finishedAt, truncated: !!job.truncated, bgWritten: !!job.bgWritten, bgIndex: job.bgIndex, startedAt: job.startedAt, body });
+                    head: job.head || {status: 0, type: 'application/json'}, commitUncertain: !!job.commitUncertain, status: job.status, created: job.created, mismatch: !!job.mismatch, failure: job.failure ? { message: String(job.failure.message || job.failure).slice(0,160) } : null, saveFailed: !!job.saveFailed, readbackPending: !!job.readbackPending, awaitingNativeSave: !!job.awaitingNativeSave, baseLength: job.baseLength, cont: job.bgWritten ? null : job.cont, regenOld: job.regenOld, swipeIndex: job.swipeIndex, finishedAt: job.finishedAt, truncated: !!job.truncated, bgWritten: !!job.bgWritten, bgIndex: job.bgIndex, startedAt: job.startedAt, body });
             }
             if (list.length) host.localStorage.setItem(STORE, JSON.stringify(list));
             else host.localStorage.removeItem(STORE);
@@ -654,7 +654,14 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     function pump(job, request) {
         request.then(async response => {
             job.head = { status: response.status, statusText: response.statusText, type: response.headers.get('content-type') || 'application/json' };
-            log('transport:headers', {s:sid(job.key), task:job.id, http:response.status, attached:!!job.attached});
+            // Documented host trace header, read-only; never add or modify request headers.
+            let trace = null;
+            try {
+                const value = response.headers.get('x-tauritavern-trace-id');
+                if (typeof value === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(value)) trace = value;
+            } catch { /* optional diagnostic */ }
+            job.hostTrace = trace;
+            log('transport:headers', {s:sid(job.key), task:job.id, http:response.status, attached:!!job.attached, hostTrace:trace});
             job.onHead?.();
             const add = value => {
                 if (!value?.byteLength || job.status !== 'running') return;
@@ -1702,11 +1709,13 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         return -1;
     }
     async function reconcileExisting(job) {
+        const retryReadback = arguments[1]?.retryReadback === true;
         if (disposed || current().key !== job.key || job.status === 'running' || job.detaching || job.pendingDetach || nativeSaveChains.has(job.key) || nativeSaveFailures.has(job.key) || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true) return false;
         const c = ctx(), error = jobError(job);
+        if (retryReadback && (!job.readbackPending || !job.saveFailed || !error)) return false;
         if (error) {
             const recovered = recoveryReceiptIndex(job, c.chat, error);
-            if (recovered < 0 || job.receiptReadbackAttempted || job.saveFailed || job.awaitingNativeSave || reattachBusy) return false;
+            if (recovered < 0 || (!retryReadback && (job.receiptReadbackAttempted || job.saveFailed)) || job.awaitingNativeSave || reattachBusy) return false;
             const existing = c.chat[recovered];
             job.receiptReadbackAttempted = true;
             reattachBusy = true;
@@ -1719,7 +1728,10 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 log('reply:existing-receipt-verified', {s:sid(job.key), index:recovered, parserOutcome:'unconfirmed'});
                 drop(job); return true;
             } catch (cause) {
-                job.saveFailed = true; persist(); logError('reply-existing-receipt', cause); return true;
+                if (!disposed && current().key === job.key && stillOwnsTask(sessions, job.key, job)) {
+                    job.saveFailed = true; job.readbackPending = true; persist();
+                }
+                logError('reply-existing-receipt', cause); return true;
             } finally { reattachBusy = false; }
         }
         const receipt = receiptIndex(job, c.chat), last = c.chat.length - 1;
@@ -1841,13 +1853,14 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             plugin: VERSION, time: new Date().toISOString(), uptimeMs: Date.now() - startedAt,
             userAgent: host.navigator.userAgent, tauri: !!(host.__TAURI__ || host.__TAURI_INTERNALS__), app: appVersion,
             viewport: [host.innerWidth, host.innerHeight], visible: doc.visibilityState,
+            hostContract: { abiVersion: Number.isInteger(host.__TAURITAVERN__?.abiVersion) ? host.__TAURITAVERN__.abiVersion : null, publicLogIndex: typeof host.__TAURITAVERN__?.api?.dev?.llmApiLogs?.index === 'function' },
             mainApi: (() => { try { return ctx().mainApi; } catch { return null; } })(),
             group: !!current().group, current: sid(curKey),
             state: { ...genState(), switching, switchingForMs: switching ? Date.now() - switchingSince : 0, reattachBusy, replayArmed: !!replayArm, fetchArmed: !!armed, parallelOn: isOn(), fetchHooked: host.fetch === parallelFetch, hasPromptEvent: !!events.GENERATE_AFTER_DATA, launcherSide, panelOpen, drafts: drafts.size },
             replyStorage: { ...storageStatus, manualSaveRetries: manualSaveRetries.size },
             backgroundWrite: { safeNativeCommit: settings.safeNativeCommit !== false, enabled: bgEnabled(), progress: settings.backgroundProgress === true, blocked: bgBlocked, active: bgActive, fast: settings.safeNativeCommit === false && settings.fastWriteBack !== false },
             sessions: [...sessions.values()].map(s => ({ s: sid(s.key), here: s.key === curKey, unread: s.unread,
-                job: s.job ? { task: s.job.id, type: s.job.type, phase: taskPhase(s.job), displayCode: taskDisplayOutcome(s.job, jobError(s.job))?.code ?? null, nativeEnded: !!s.job.nativeEnded, nativeSaveObserved: !!s.job.nativeSaveObserved, nativeSaveConfirmed: !!s.job.nativeSaveConfirmed, bgWritten: !!s.job.bgWritten, saveFailed: !!s.job.saveFailed, awaitingNativeSave: !!s.job.awaitingNativeSave, truncated: !!s.job.truncated, status: s.job.status, commitUncertain: !!s.job.commitUncertain, attached: s.job.attached, detaching: s.job.detaching, http: s.job.head?.status ?? null, bytes: s.job.bytes, created: s.job.created, mismatch: !!s.job.mismatch } : null })),
+                job: s.job ? { task: s.job.id, hostTrace: s.job.hostTrace || null, readbackPending: !!s.job.readbackPending, type: s.job.type, phase: taskPhase(s.job), displayCode: taskDisplayOutcome(s.job, jobError(s.job))?.code ?? null, nativeEnded: !!s.job.nativeEnded, nativeSaveObserved: !!s.job.nativeSaveObserved, nativeSaveConfirmed: !!s.job.nativeSaveConfirmed, bgWritten: !!s.job.bgWritten, saveFailed: !!s.job.saveFailed, awaitingNativeSave: !!s.job.awaitingNativeSave, truncated: !!s.job.truncated, status: s.job.status, commitUncertain: !!s.job.commitUncertain, attached: s.job.attached, detaching: s.job.detaching, http: s.job.head?.status ?? null, bytes: s.job.bytes, created: s.job.created, mismatch: !!s.job.mismatch } : null })),
             errors, log: logs.map(entry => entry.length > 2 ? `${entry[0]} ${entry[1]} ${JSON.stringify(entry[2])}` : `${entry[0]} ${entry[1]}`),
         };
     }
@@ -2576,10 +2589,15 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 if (disposed || current().key !== key || !stillOwnsTask(sessions, key, owner)
                     || switching || reattachBusy || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true)
                     throw new Error('聊天状态已改变，未执行保存重试');
+                if (owner?.readbackPending) {
+                    await reconcileExisting(owner, { retryReadback:true });
+                    if (stillOwnsTask(sessions, key, owner)) throw new Error('尚未确认已有回复的保存记录');
+                    return;
+                }
                 await saveCurrentChat(key);
             });
             if (retry.started) {
-                notify('正在重试保存；不会重新调用模型。');
+                notify(owner?.readbackPending ? '正在重新核对已有记录；不会写入聊天或调用模型。' : '正在重试保存；不会重新调用模型。');
                 void retry.promise.then(() => {
                     if (!disposed && current().key === key && stillOwnsTask(sessions, key, owner)) { settle(); scheduleReattach(50); queueRender(); }
                 }, error => { if (!disposed && current().key === key && stillOwnsTask(sessions, key, owner)) notify('保存重试失败，回复已保留：' + shortError(error)); });
