@@ -127,6 +127,34 @@
     }
     const MAX_SESSIONS = 3;
     const sessions = new Map();
+    // Research-only, bounded in-memory trace. No body, URL, names or credentials.
+    const probeBuffer = [], probeCounts = Object.create(null), probeAliases = new Map(), probeObjects = new WeakMap();
+    let probeSeq = 0, probeObjectSeq = 0, probeDropped = 0;
+    function probeIdentity(value) {
+        if (!value || (typeof value !== 'object' && typeof value !== 'function')) return null;
+        if (!probeObjects.has(value)) probeObjects.set(value, ++probeObjectSeq);
+        return probeObjects.get(value);
+    }
+    function probe(id, kind, value = null) {
+        try {
+            if (!probeAliases.has(id)) probeAliases.set(id, id === 'main' ? 'main' : 'child-' + probeAliases.size);
+            const alias = probeAliases.get(id);
+            const key = alias + ':' + kind;
+            probeCounts[key] = (probeCounts[key] || 0) + 1;
+            if (probeBuffer.length >= 500) { probeBuffer.shift(); probeDropped++; }
+            probeBuffer.push({ seq: ++probeSeq, ms: Math.round(host.performance.now()), session: alias, kind, value });
+        } catch { /* observational code may never break native behavior */ }
+    }
+    function probeSnapshot(session, kind) {
+        try {
+            const w = session?.win || session?.frame?.contentWindow;
+            if (!w) return;
+            probe(session.id, kind, { document: probeIdentity(w.document), api: probeIdentity(w.__twintailPlugin__),
+                twinTailMarker: w.__twintailPlugin_loaded__ === true, frameConnected: session.frame?.isConnected ?? null });
+        } catch { /* no access */ }
+    }
+    function probeSettingsCommand(command) { return typeof command === 'string' && /settings/i.test(command); }
+
     recordPageStage('启动扩展');
     const recentChatTimes = new Map();
     const teardown = [];
@@ -721,7 +749,12 @@
             return;
         }
         const switching = activeId !== id;
-        if (switching) { sessions.get(activeId)?.profile?.flush(); void sessions.get(id).profile?.activate(); }
+        if (switching) {
+            probeSnapshot(sessions.get(activeId), 'switch_from'); probeSnapshot(sessions.get(id), 'switch_to');
+            if (sessions.get(activeId)?.profile) probe(activeId, 'profile_flush');
+            if (sessions.get(id)?.profile) probe(id, 'profile_activate');
+            sessions.get(activeId)?.profile?.flush(); void sessions.get(id).profile?.activate();
+        }
         if (switching) { cancelReadingRestore(); rememberReading(sessions.get(activeId)); }
         activeId = id;
         sessions.get(id).unreadCompletion = false;
@@ -736,6 +769,7 @@
         }
         panelOpen = false; pickerOpen = false; render();
         if (switching) restoreReading(sessions.get(id));
+        if (switching) probeSnapshot(sessions.get(id), 'switch_visible');
         // Do not move or remove frames: doing so can tear down their browsing context.
     }
     panel.addEventListener('cancel', e => { e.preventDefault(); panelOpen = false; pickerOpen = false; render(); });
@@ -1083,6 +1117,11 @@
         }
         if (host.__PT_INSTALL_SCROLL_QR_COMPAT__) session.cleanups.push(host.__PT_INSTALL_SCROLL_QR_COMPAT__(session.win, () => sessions.get(activeId)?.win || host));
         const w = session.win, c = ctx(w), events = c.eventTypes || c.event_types;
+        probeSnapshot(session, 'attach_session');
+        // Existing emitter subscription mechanism; observe without modifying events.
+        for (const event of ['APP_READY', 'CHAT_CHANGED', 'OAI_PRESET_CHANGED_BEFORE', 'OAI_PRESET_CHANGED_AFTER', 'PRESET_CHANGED', 'SETTINGS_UPDATED', 'CHATCOMPLETION_MODEL_CHANGED', 'GENERATION_STARTED', 'GENERATION_STOPPED', 'GENERATION_ENDED']) {
+            on(c.eventSource, events[event], () => { probe(session.id, 'event_' + event); }, session);
+        }
         if (w !== host) session.cleanups.push(bindAudioGesture(w));
         on(c.eventSource, events.GENERATION_STARTED, (type, _options, dryRun) => {
             if (dryRun) return;
@@ -1220,6 +1259,8 @@
     // existing TT bridge, retains native stream parsing, and isolates settings.
     function childPrelude(id, avatar, baseURL, protectExisting, isolateParent) {
         const parentHost = window.parent;
+        const emitProbe = (kind, value = null) => { try { parentHost.__PARALLEL_TAVERN_V2__?.observeResearch?.(id, kind, value); } catch {} };
+        emitProbe('child_boot');
         window.__PT_CHILD_ID__ = id;
         // 本插件自己用这份引用找主页面；下面隔离后 window.parent 不再指向主页面。
         Object.defineProperty(window, '__PT_HOST__', { value: parentHost });
@@ -1367,6 +1408,8 @@
             if (typeof core?.invoke === 'function') {
                 const childApi = Object.create(api), childCore = Object.create(core);
                 Object.defineProperty(childCore, 'invoke', { value: async (...args) => {
+                    const observeSettings = typeof args[0] === 'string' && /settings/i.test(args[0]);
+                    if (observeSettings) emitProbe('ipc_settings_begin');
                     const writesChat = /^(?:(?:begin|append|finish)_chat_commit|(?:save|write|append|truncate|delete|rename|commit)_(?:character_|group_)?chat(?:_|$))/.test(args[0]);
                     if (writesChat) guardChatWrite();
                     const writeKey = writesChat ? currentChatKey() : null;
@@ -1381,8 +1424,10 @@
                             trace.chatProtection.writeFailed = failedWrites.size > 0;
                             if (args[0] === 'finish_chat_commit') nativeCommitVersion = null;
                         }
+                        if (observeSettings) emitProbe('ipc_settings_resolved');
                         return localizeBinary(result);
                     } catch (error) {
+                        if (observeSettings) emitProbe('ipc_settings_rejected');
                         if (writesChat) { failedWrites.add(writeKey); trace.chatProtection.writeFailed = true; }
                         throw error;
                     } finally { if (writesChat) trace.chatProtection.pendingWrites--; }
@@ -1427,6 +1472,7 @@
                 if (token) return new Response(JSON.stringify({ token }), { headers: { 'Content-Type': 'application/json' } });
             }
             if (url.origin === new URL(baseURL).origin && /\/api\/settings\/(save|patch)$/.test(url.pathname) && method === 'POST') {
+                emitProbe('http_settings_synthetic');
                 return new Response(JSON.stringify({ result: 'ok', ...(localRevision || {}) }), { headers: { 'Content-Type': 'application/json' } });
             }
             // Only route names and status/timing are retained: never bodies, query
@@ -1580,6 +1626,7 @@
             // 副窗口自行重载后是没有引导脚本保护的原生页面：标记失败并释放。
             // iframe 的 WindowProxy 跨导航保持不变，因此以引导标记判断，而非比较 contentWindow。
             const reloaded = () => {
+                probeSnapshot(s, 'frame_load_or_pagehide_check');
                 if (disposed || sessions.get(id) !== s || s.released) return;
                 let marked = false;
                 try { marked = frame.contentWindow?.__PT_CHILD_ID__ === id && (!s.win || frame.contentWindow === s.win); } catch {}
@@ -1629,6 +1676,7 @@
         if (!disposed) queueRender();
     }
     function markReloaded(s) {
+        probe(s.id, 'reload_detected');
         s.phase = '副窗口被重载';
         failSession(s, '窗口已重载，请关闭后重新打开', '窗口已重载');
     }
@@ -1779,6 +1827,7 @@
     function diagnostics() {
         return {
             script: 'Parallel Tavern', version: VERSION,
+            researchTrace: { schema: 1, dropped: probeDropped, counts: { ...probeCounts }, records: [...probeBuffer] },
             host: host.__TAURITAVERN__ || host.__TAURI_RUNNING__ ? 'TauriTavern' : 'SillyTavern / browser',
             platformABI: host.__TAURITAVERN__?.abiVersion ?? null,
             startupTiming: { ...startupTiming },
@@ -1842,6 +1891,7 @@
             });
         }, attachChild, reportChild, diagnostics, dispose,
         mode: 'multi-window',
+        observeResearch: (id, kind) => { if (sessions.has(id) && ['child_boot','http_settings_synthetic','ipc_settings_begin','ipc_settings_resolved','ipc_settings_rejected'].includes(kind)) probe(id, kind); },
         ownsChild: (w, id) => !disposed && !sessions.get(id)?.released && sessions.get(id)?.win === w && sessions.get(id)?.frame?.contentWindow === w,
         ownsChat: (w, id, avatar, chat) => {
             const session = sessions.get(id);
@@ -1899,7 +1949,14 @@
         const url = new URL(typeof input === 'string' || input instanceof host.URL ? String(input) : input.url, host.location.href);
         const method = String(init.method || input?.method || 'GET').toUpperCase();
         const chatWrite = !disposed && !init.__ptChildWrite && url.origin === host.location.origin && method !== 'GET' && /\/api\/chats\/(save|save-metadata|rename|delete)$/.test(url.pathname);
-        if (!chatWrite) return originalMainFetch.call(host, input, init);
+        if (!chatWrite) {
+            if (!disposed && url.origin === host.location.origin && /\/api\/settings\/(save|patch)$/.test(url.pathname) && method === 'POST') {
+                probe('main', 'http_settings_begin');
+                try { const response = await originalMainFetch.call(host, input, init); probe('main', 'http_settings_response', response.status); return response; }
+                catch (error) { probe('main', 'http_settings_rejected'); throw error; }
+            }
+            return originalMainFetch.call(host, input, init);
+        }
         let key = mainChatKey();
         if (typeof init.body === 'string') {
             let payload; try { payload = JSON.parse(init.body); } catch {}
@@ -1943,7 +2000,14 @@
         Object.defineProperty(observedCore, '__ptChildInvoke', { value: originalInvoke });
         Object.defineProperty(observedCore, 'invoke', { value: async (...args) => {
             const write = !disposed && /^(?:(?:begin|append|finish)_chat_commit|(?:save|write|append|truncate|delete|rename|commit)_(?:character_|group_)?chat(?:_|$))/.test(args[0]);
-            if (!write) return originalInvoke(...args);
+            if (!write) {
+                if (probeSettingsCommand(args[0])) {
+                    probe('main', 'ipc_settings_begin');
+                    try { const result = await originalInvoke(...args); probe('main', 'ipc_settings_resolved'); return result; }
+                    catch (error) { probe('main', 'ipc_settings_rejected'); throw error; }
+                }
+                return originalInvoke(...args);
+            }
             const key = mainChatKey();
             let version = mainWriteVersions.get(key) || 0;
             if (args[0] === 'begin_chat_commit') commitVersion = { key, version };
