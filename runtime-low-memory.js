@@ -1,11 +1,11 @@
-/* 并行对话 0.8.2 — 低内存单页面后台生成（基于 0.6.8-r7）。
+/* 并行对话 0.8.3 — 低内存单页面后台生成（基于 0.6.8-r7）。
  *
  * 不再为每个会话启动第二个酒馆页面（iframe）。切换对话时，只把正在进行的
  * 生成请求留在后台继续接收；切回该对话后，由酒馆原生流程把保存下来的响应
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.8.2';
+const VERSION = '0.8.3';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
@@ -188,6 +188,21 @@ function singleFlight(map, key, operation) {
 }
 function stillOwnsTask(sessions, key, owner) {
     return (sessions.get(key)?.job || null) === (owner || null);
+}
+
+// Read-only classification for completed saves. Never use metadata-only success as proof of message persistence.
+function saveCallbackDisposition(sessions, key, owner, sequenceMap, sequence, metaOnly, error) {
+    if (!metaOnly && sequenceMap.get(key) !== sequence) return 'superseded';
+    if (!stillOwnsTask(sessions, key, owner)) return 'stale_owner';
+    if (metaOnly && !error) return 'metadata_only';
+    return error ? 'failed' : 'saved';
+}
+function snapshotStillMatches(message, expected) {
+    return !!message && !!expected && stableSwipeState(message, expected.swipe !== null)
+        && message.mes === expected.text && (message.swipe_id ?? null) === expected.swipe
+        && (!expected.swipeValues || (Array.isArray(message.swipes) && message.swipes.length === expected.swipeValues.length && expected.swipeValues.every((v,i)=>message.swipes[i]===v)))
+        && (message.extra?.pt_finalized || null) === expected.receipt
+        && (message.extra?.pt_ended || null) === expected.ended;
 }
 
 function confirmedReplyIndex(job, chat, text) {
@@ -432,7 +447,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const old = sessions.get(oldKey);
         if (!old || old.job || old.avatar !== info.avatar || sessions.has(info.key)) return false;
         // 旧聊天还有保存链或保存失败记录时不改写，避免跳过等待和重试。
-        if (nativeSaveChains.has(oldKey) || nativeSaveFailures.has(oldKey)) return false;
+        if (nativeSaveChains.has(oldKey) || manualSaveRetries.has(oldKey) || nativeSaveFailures.has(oldKey)) return false;
         // 只有刚开的新聊天才原地替换；从历史打开的旧聊天仍新建一张卡。
         let length = Infinity; try { length = ctx().chat?.length ?? Infinity; } catch { /* ignore */ }
         if (length > 1) return false;
@@ -639,9 +654,11 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     function pump(job, request) {
         request.then(async response => {
             job.head = { status: response.status, statusText: response.statusText, type: response.headers.get('content-type') || 'application/json' };
+            log('transport:headers', {s:sid(job.key), task:job.id, http:response.status, attached:!!job.attached});
             job.onHead?.();
             const add = value => {
                 if (!value?.byteLength || job.status !== 'running') return;
+                if (!job.bytes) log('transport:first-data', {s:sid(job.key), task:job.id, attached:!!job.attached});
                 job.chunks.push(value); job.bytes += value.byteLength;
                 if (job.front) { try { job.front.enqueue(value.slice()); } catch { job.front = null; } }
             };
@@ -650,8 +667,9 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 const reader = response.body.getReader();
                 for (;;) { const { done, value } = await reader.read(); if (done) break; add(value); }
             } else add(new Uint8Array(await response.arrayBuffer()));
+            log('transport:eof', {s:sid(job.key), task:job.id, bytes:job.bytes, attached:!!job.attached, status:job.status});
             finish(job);
-        }).catch(error => finish(job, error));
+        }).catch(error => { log('transport:rejected', {s:sid(job.key), task:job.id, name:String(error?.name || 'Error'), bytes:job.bytes, attached:!!job.attached}); finish(job, error); });
     }
     function buildResponse(job, bytes = null) {
         const head = job.head;
@@ -665,7 +683,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 for (const chunk of job.chunks) c.enqueue(chunk.slice());
                 if (job.status !== 'running') { if (job.failure || job.truncated) c.error(new Error('响应连接中断')); else c.close(); } else job.front = c;
             },
-            cancel() { if (job.front === controller) job.front = null; },
+            cancel() { log('transport:reader-cancel', {s:sid(job.key), task:job.id, currentConsumer:job.front === controller, detaching:!!job.detaching, status:job.status}); if (job.front === controller) job.front = null; },
         });
         return new host.Response(body, init);
     }
@@ -851,17 +869,22 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             if (!metaOnly) nativeSaveSequence.set(saveKey, sequence);
             const owner = sessions.get(saveKey)?.job;
             const completedAtSave = !!owner && owner.attached && !owner.detaching && !owner.pendingDetach && owner.status !== 'running' && !jobError(owner) && current().key === saveKey && renderObserved.get(ctx().chat[ctx().chat.length - 1]) === owner.id && stableSwipeState(ctx().chat[ctx().chat.length - 1], owner.type === 'swipe');
+            const saveMessage = current().key === saveKey ? ctx().chat[ctx().chat.length - 1] : null;
             const note = error => {
-                if (!metaOnly && nativeSaveSequence.get(saveKey) !== sequence) return;
-                if (metaOnly && !error) return;
-                const job = sessions.get(saveKey)?.job === owner ? owner : null;
+                const disposition = saveCallbackDisposition(sessions, saveKey, owner, nativeSaveSequence, sequence, metaOnly, error);
+                if (disposition === 'superseded' || disposition === 'stale_owner') {
+                    log('save:ignored-stale-callback', {s:sid(saveKey), task:owner?.id || null, sequence, disposition, failed:!!error});
+                    return;
+                }
+                if (disposition === 'metadata_only') return;
+                const job = owner;
                 if (error) {
                     nativeSaveFailures.set(saveKey, error);
                     if (job) {
                         job.saveFailed = true; job.nativeSaveConfirmed = false; job.nativeSaveObserved = false;
                         if (current().key === saveKey) {
                             const chat = ctx().chat, last = chat[chat.length - 1];
-                            if (last && !last.is_user && (job.type === 'continue' || job.type === 'swipe' || chat.length > job.baseLength)) { (last.extra ||= {}).pt_job = job.id; job.created = true; }
+                            if (last && last === saveMessage && !last.is_user && !last.is_system && (!last.extra?.pt_job || last.extra.pt_job === job.id) && !last.extra?.pt_finalized && (job.type === 'continue' || job.type === 'swipe' || chat.length > job.baseLength)) { (last.extra ||= {}).pt_job = job.id; job.created = true; }
                         }
                         persist();
                     }
@@ -1507,6 +1530,10 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             recordReading();
             const now = current();
             if (now.avatar === target.avatar && (!target.chatId || now.chatId === target.chatId)) { log('switch:already-here'); panelOpen = false; pickerOpen = false; render(); scheduleReattach(50); return; }
+            if (manualSaveRetries.has(now.key)) {
+                log('switch:manual-save-in-flight', {s:sid(now.key)});
+                notify('当前聊天正在确认保存，请保存结束后再切换。'); return;
+            }
             const character = ctx().characters.find(item => item?.avatar === target.avatar);
             const wantedChat = target.chatId || character?.chat;
             if (character && wantedChat && !sessions.has(target.avatar + '\n' + wantedChat) && sessions.size >= MAX_SESSIONS) {
@@ -2537,6 +2564,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             try { profile?.prepareSend?.(); }
             catch (error) { event.preventDefault(); event.stopImmediatePropagation(); notify(shortError(error)); return; }
         }
+        if (wantsGeneration && !nativeReplayClick && manualSaveRetries.has(current().key)) { event.preventDefault(); event.stopImmediatePropagation(); log('send:manual-save-in-flight', {s:sid(current().key)}); return; }
         if (wantsGeneration && !nativeReplayClick && job?.commitUncertain) { event.preventDefault(); event.stopImmediatePropagation(); notify('上次消息后处理结果尚未确认，已保留回复，避免重复处理。'); return; }
         if (wantsGeneration && !nativeReplayClick && (nativeSaveFailures.has(current().key) || job?.saveFailed || job?.awaitingNativeSave)) {
             event.preventDefault(); event.stopImmediatePropagation();
