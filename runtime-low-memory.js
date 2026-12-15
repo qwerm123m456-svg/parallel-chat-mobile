@@ -1,21 +1,22 @@
-/* 并行对话 0.7.10 — 低内存单页面后台生成（基于 0.6.8-r7）。
+/* 并行对话 0.8.0 — 低内存单页面后台生成（基于 0.6.8-r7）。
  *
  * 不再为每个会话启动第二个酒馆页面（iframe）。切换对话时，只把正在进行的
  * 生成请求留在后台继续接收；切回该对话后，由酒馆原生流程把保存下来的响应
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.7.10';
+const VERSION = '0.8.0';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
+const ARCHIVE = STORE + '.archived.v1';
 const STORE_LIMIT = 1500000;
 const GEN_URL = /\/api\/(?:backends\/(?:chat-completions|text-completions|kobold)\/generate|novelai\/generate(?:-stream)?)(?:[?#]|$)/;
 const TYPES = ['normal', 'regenerate', 'swipe', 'continue'];
 const NULL_BODY = [101, 204, 205, 304];
 
 // ---------------------------------------------------------------------------
-// 响应解析：只用于面板预览、复制文本，以及接口类型改变后的兜底转码。
+// 响应解析：用于面板预览、复制文本及完整性判断；不伪造接口响应。
 // 正常切回时直接回放原始字节，由酒馆自己解析。
 // ---------------------------------------------------------------------------
 const asText = value => typeof value === 'string' ? value
@@ -34,34 +35,121 @@ function pick(data, out) {
         || (typeof data.delta?.thinking === 'string' ? data.delta.thinking : '')
         || (Array.isArray(parts) ? parts.filter(p => p.thought).map(p => p.text || '').join('') : '');
 }
+// Pure, conservative structural checks; do not turn an incomplete response into success.
+function responseFailure(body) {
+    const inspect = data => {
+        if (!data || typeof data !== 'object') return null;
+        if (data.error || data.type === 'error' || data.type === 'response.failed' || data.status === 'failed') return '接口返回错误';
+        if (data.type === 'response.incomplete' || data.status === 'incomplete' || data.response?.status === 'incomplete') return '接口返回未完成状态';
+        if (data.promptFeedback?.blockReason || (Array.isArray(data.choices) && data.choices.some(c => c?.finish_reason === 'content_filter' || c?.delta?.refusal || c?.message?.refusal)) || (Array.isArray(data.candidates) && data.candidates.some(c => ['SAFETY','PROHIBITED_CONTENT','BLOCKLIST','SPII','RECITATION'].includes(c?.finishReason))) || /refusal/.test(String(data.type || ''))) return '接口返回拒绝或过滤状态';
+        return null;
+    };
+    const inspectLine = line => { try { return inspect(JSON.parse(line)); } catch { return null; } };
+    const whole = inspectLine(body);
+    if (whole) return whole;
+    for (const line of body.split(/\r?\n/)) {
+        const text = line.trim();
+        const value = text.startsWith('data:') ? text.slice(5).trim() : text;
+        if (value.startsWith('{')) { const error = inspectLine(value); if (error) return error; }
+    }
+    return null;
+}
+// Only recognize an already existing final message using exact content and strong ownership evidence.
+function knownStreamIncomplete(body) {
+    let recognized = false, terminal = false;
+    for (const line of String(body || '').split(/\r?\n/)) {
+        const raw = line.trim();
+        const value = raw.startsWith('data:') ? raw.slice(5).trim() : raw;
+        if (value === '[DONE]') { terminal = true; continue; }
+        if (!value.startsWith('{')) continue;
+        let data; try { data = JSON.parse(value); } catch { continue; }
+        if (Array.isArray(data.choices)) { recognized = true; if (data.choices.some(c => c?.finish_reason != null)) terminal = true; }
+        if (Array.isArray(data.candidates)) { recognized = true; if (data.candidates.some(c => c?.finishReason)) terminal = true; }
+        if (/^response\./.test(data.type || '')) { recognized = true; if (['response.completed','response.incomplete','response.failed'].includes(data.type)) terminal = true; }
+        if (['message_start','content_block_start','content_block_delta','content_block_stop','message_delta','message_stop'].includes(data.type)) { recognized = true; if (data.type === 'message_stop') terminal = true; }
+    }
+    return recognized && !terminal;
+}
+// Read-only consistency check. Never repair or delete another plugin's swipe data.
+// Transient native placeholders are allowed during generation, not as proof of a completed save.
+function stableSwipeState(message, required = false) {
+    if (!message || typeof message.mes !== 'string') return false;
+    const swipes = message.swipes, info = message.swipe_info;
+    if (swipes == null && info == null && message.swipe_id == null) return !required;
+    const index = message.swipe_id;
+    if (!Array.isArray(swipes) || !Array.isArray(info) || !Number.isInteger(index) || index < 0 || index >= swipes.length || swipes.length !== info.length) return false;
+    for (let i = 0; i < swipes.length; i++) {
+        if (typeof swipes[i] !== 'string' || !info[i] || typeof info[i] !== 'object' || Array.isArray(info[i])) return false;
+    }
+    return swipes[index] === message.mes;
+}
+function receiptIndex(job, chat) {
+    if (!job || !Array.isArray(chat) || !job.id) return -1;
+    const matches = [];
+    for (let i = 0; i < chat.length; i++) {
+        const m = chat[i];
+        if (!m || m.is_user || m.is_system || !stableSwipeState(m, job.type === 'swipe') || m.extra?.pt_finalized !== job.id || m.extra?.pt_ended !== job.id || m.extra?.pt_commit_uncertain) continue;
+        if (job.type === 'swipe' && Number(m.swipe_id) !== job.swipeIndex) continue;
+        if (m.extra?.pt_bg && m.extra.pt_bg !== job.id) continue;
+        matches.push(i);
+    }
+    return matches.length === 1 && matches[0] === chat.length - 1 ? matches[0] : -1;
+}
+function nativeReplyCandidate(job, chat, index) {
+    if (!job || !Array.isArray(chat) || !Number.isInteger(index) || index !== chat.length - 1) return false;
+    const m = chat[index];
+    if (!m || m.is_user || m.is_system || !stableSwipeState(m, job.type === 'swipe') || (m.extra?.pt_job && m.extra.pt_job !== job.id) || m.extra?.pt_bg) return false;
+    if (job.type === 'normal' || job.type === 'regenerate') {
+        if (chat.length !== job.baseLength + 1) return false;
+    } else if (job.type === 'swipe') {
+        if (chat.length !== job.baseLength || Number(m.swipe_id) !== job.swipeIndex || !Array.isArray(m.swipes)) return false;
+    } else if (job.type === 'continue') {
+        if (chat.length !== job.baseLength || typeof job.cont?.mes !== 'string') return false;
+    } else return false;
+    const start = chatTimestamp(m.gen_started), end = chatTimestamp(m.gen_finished);
+    return !!start && !!end && start >= job.startedAt - 10000 && end >= start && end >= job.startedAt && (!job.finishedAt || end <= job.finishedAt + 30000);
+}
+function taskPhase(job) {
+    if (job.detaching || job.pendingDetach) return 'detaching';
+    if (job.commitUncertain) return 'commit_uncertain';
+    if (job.status === 'running') return job.attached ? 'foreground_running' : 'background_running';
+    if (job.saveFailed || job.awaitingNativeSave) return 'save_pending';
+    if (job.failure || job.truncated || job.status === 'stopped') return 'failed';
+    if (job.bgWritten) return 'postprocess_pending';
+    if (job.mismatch) return 'ownership_conflict';
+    return job.attached ? 'native_finalize_pending' : 'response_ready';
+}
+function confirmedReplyIndex(job, chat, text) {
+    if (!job || job.status !== 'done' || job.truncated || !text || !Array.isArray(chat)) return -1;
+    const index = chat.length - 1, m = chat[index];
+    if (!m || m.is_user || m.is_system || !stableSwipeState(m, job.type === 'swipe') || m.extra?.pt_bg || (m.extra?.pt_job && m.extra.pt_job !== job.id)) return -1;
+    if (!Number.isInteger(job.baseLength) || !Number.isFinite(job.startedAt) || job.startedAt <= 0) return -1;
+    const finished = chatTimestamp(m.gen_finished), started = chatTimestamp(m.gen_started);
+    if (!finished || !started || started < job.startedAt - 10000 || finished < job.startedAt || finished < started) return -1;
+    if (job.finishedAt && finished > job.finishedAt + 30000) return -1;
+    if (job.type === 'swipe') {
+        if (chat.length !== job.baseLength || !Number.isInteger(job.swipeIndex) || Number(m.swipe_id) !== job.swipeIndex || m.swipes?.[job.swipeIndex] !== text) return -1;
+    } else if (job.type === 'continue') {
+        if (chat.length !== job.baseLength || typeof job.cont?.mes !== 'string') return -1;
+        text = job.cont.mes + text;
+    } else if (['normal','regenerate'].includes(job.type)) {
+        if (chat.length !== job.baseLength + 1) return -1;
+    } else return -1;
+    if (String(m.mes ?? '') !== text) return -1;
+    return index;
+}
 function parseBody(body) {
     const out = { text: '', reasoning: '' };
     if (/^\s*[[{"]/.test(body)) {
         try { const data = JSON.parse(body); if (typeof data === 'string') out.text = data; else pick(data, out); return out; } catch { /* 可能是被截断的流 */ }
     }
     for (const line of body.split(/\r?\n/)) {
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
+        const trimmed = line.trim();
+        const payload = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed.startsWith('{') ? trimmed : '';
         if (!payload || payload === '[DONE]') continue;
         try { pick(JSON.parse(payload), out); } catch { /* 不完整的最后一行 */ }
     }
     return out;
-}
-// 同时带上各家接口的字段，酒馆按当前接口类型取其中一种。
-function reencode({ text, reasoning }, stream) {
-    if (!stream) {
-        return JSON.stringify({
-            choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: text, ...(reasoning ? { reasoning_content: reasoning } : {}) }, text }],
-            content: [{ type: 'text', text }], results: [{ text }], output: text,
-        });
-    }
-    const chunk = (t, r) => 'data: ' + JSON.stringify({
-        type: 'content_block_delta', token: t,
-        choices: [{ index: 0, text: t, delta: { content: t, ...(r ? { reasoning_content: r } : {}) } }],
-        delta: r ? { type: 'thinking_delta', thinking: r } : { type: 'text_delta', text: t },
-        candidates: [{ content: { parts: [r ? { text: r, thought: true } : { text: t }] } }],
-    }) + '\n\n';
-    return (reasoning ? chunk('', reasoning) : '') + chunk(text, '') + 'data: [DONE]\n\n';
 }
 function signature(input, init) {
     let path = '';
@@ -157,7 +245,9 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     let building = null;          // 原生生成已开始、请求尚未发出
     let lastGenStart = 0, dryActiveUntil = 0, sendIntentAt = 0;
     let fgFinishedKey = null, lastStoppedAt = 0;   // 前台生成刚结束（侧边小条显示绿色用）
-    const finalizedMessages = new WeakSet();
+    const finalizedMessages = new WeakMap();
+    const endedMessages = new WeakMap();
+    const renderObserved = new WeakMap();
     const nativeSaveFailures = new Map();
     const nativeSaveChains = new Map(), nativeSaveSequence = new Map();
     const drafts = new Map();                       // 每个会话各自的未发送草稿
@@ -247,7 +337,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     // final save finish. The processor is cleared only after those steps return.
     // 流式中途出错时酒馆把处理器标为 isStopped，之后不再清空（直到下一次生成）：不能当作仍在收尾。
     const nativeStream = () => { try { const p = ctx().streamingProcessor; return p && !(p.isStopped && pressFlag() !== true) ? p : null; } catch { return null; } };
-    const foregroundJob = () => [...jobs.values()].find(job => job.attached) || null;
+    const foregroundJob = () => [...jobs.values()].find(job => job.attached && job.key === current().key) || null;
     function ensureSession(info) {
         let session = sessions.get(info.key);
         if (!session) {
@@ -324,8 +414,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         }
         const state = job.previewState ||= { decoder: new TextDecoder(), index: 0, pending: '', out: { text: '', reasoning: '' } };
         const consume = line => {
-            if (!line.startsWith('data:')) return;
-            const payload = line.slice(5).trim();
+            const trimmed = line.trim();
+            const payload = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed.startsWith('{') ? trimmed : '';
             if (!payload || payload === '[DONE]') return;
             try { pick(JSON.parse(payload), state.out); } catch { /* incomplete/malformed event */ }
         };
@@ -351,21 +441,27 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     // 这次后台请求是否以失败告终。酒馆的后端常把上游错误包成“HTTP 200 + error 字段”，所以不能只看状态码。
     function jobError(job) {
         if (!job || job.status === 'running') return null;
+        if (job.status === 'stopped') return '生成已停止';
         if (job.failure) return String(job.failure.message || job.failure).slice(0, 160) || '请求失败';
+        if (job.truncated) return '连接中断：响应未完整接收';
+        // A restored receipt may contain only a durable-chat pointer, not the original bytes.
+        if (job.bgWritten && !job.bytes) return null;
         if (job.head?.status >= 400) return `HTTP ${job.head.status}`;
         if (job.errorChecked === job.bytes) return job.errorText;
         let text = null;
         try {
             const body = bodyText(job);
+            text = responseFailure(body);
+            if (!text && job.sig?.stream && knownStreamIncomplete(body)) text = '已知流式协议未收到结束信号';
             // TauriTavern 把上游错误包装成一条正文为“[API 错误]…”的普通回复，用它特有的 id 识别。
             if (/"id"\s*:\s*"tauritavern-error/.test(body.slice(0, 600))) {
                 text = String(parsed(job).text || '').replace(/^\s*\[[^\]]*\]\s*/, '').slice(0, 160) || '接口返回了错误';
             } else if (/^\s*\{/.test(body)) {
-                const data = JSON.parse(body);
+                let data; try { data = JSON.parse(body); } catch { /* host may store multiple JSON lines */ }
                 if (data?.error) text = String(data.error?.message || data.message || data.response || (typeof data.error === 'string' ? data.error : '') || '接口返回了错误').slice(0, 160);
             }
-            if (!text && job.bytes > 0) { const got = parsed(job); if (!got.text && !got.reasoning) text = '接口没有返回内容'; }
-        } catch { /* 解析不了就当作正常内容交给原生流程 */ }
+            if (!text) { const got = parsed(job); if (!got.text) text = got.reasoning ? '未收到正文' : '接口没有返回内容'; }
+        } catch { text = '响应解析失败，无法确认完整回复'; }
         job.errorChecked = job.bytes; job.errorText = text;
         return text;
     }
@@ -381,30 +477,20 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         let size = 0, omitted = 0;
         try {
             for (const job of jobs.values()) {
-                if ((job.attached && !job.saveFailed && !job.awaitingNativeSave) || job.status === 'running' || !job.head) continue;
+                if (job.status === 'running' || (!job.head && !job.failure)) continue;
                 // 已经写进聊天文件的回复不必再在本机存一份全文，只留一条记录用来显示“待查看”。
                 const body = job.bgWritten ? '' : bodyText(job);
                 if (size + body.length > STORE_LIMIT) { omitted++; continue; }
                 size += body.length;
                 list.push({ id: job.id, key: job.key, avatar: job.avatar, name: job.name, chatId: job.chatId, type: job.type, sig: job.sig,
-                    head: job.head, created: job.created, saveFailed: !!job.saveFailed, awaitingNativeSave: !!job.awaitingNativeSave, baseLength: job.baseLength, cont: job.bgWritten ? null : job.cont, regenOld: job.regenOld, swipeIndex: job.swipeIndex, finishedAt: job.finishedAt, truncated: !!job.truncated, bgWritten: !!job.bgWritten, bgIndex: job.bgIndex, startedAt: job.startedAt, body });
+                    head: job.head || {status: 0, type: 'application/json'}, commitUncertain: !!job.commitUncertain, status: job.status, created: job.created, mismatch: !!job.mismatch, failure: job.failure ? { message: String(job.failure.message || job.failure).slice(0,160) } : null, saveFailed: !!job.saveFailed, awaitingNativeSave: !!job.awaitingNativeSave, baseLength: job.baseLength, cont: job.bgWritten ? null : job.cont, regenOld: job.regenOld, swipeIndex: job.swipeIndex, finishedAt: job.finishedAt, truncated: !!job.truncated, bgWritten: !!job.bgWritten, bgIndex: job.bgIndex, startedAt: job.startedAt, body });
             }
             if (list.length) host.localStorage.setItem(STORE, JSON.stringify(list));
             else host.localStorage.removeItem(STORE);
             storageStatus = { state: omitted ? 'limited' : list.length ? 'saved' : 'empty', omitted };
         } catch {
-            // 写不下（配额满）：旧列表绝不能留着，否则刷新后会把已处理的回复再写一遍。
-            // 先清掉，再从最新的开始逐条放回，放不下的不存。
-            let kept = [];
-            try { host.localStorage.removeItem(STORE); } catch { /* ignore */ }
-            try {
-                list.sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0));
-                for (const item of list) {
-                    try { host.localStorage.setItem(STORE, JSON.stringify([...kept, item])); kept.push(item); } catch { /* 这条放不下 */ }
-                }
-                if (!kept.length) host.localStorage.removeItem(STORE);
-            } catch { kept = []; }
-            storageStatus = kept.length ? { state: 'limited', omitted: omitted + list.length - kept.length } : { state: 'failed', omitted: 0 };
+            // Keep the last known persisted snapshot intact. Do not discard old recovery data on quota failure.
+            storageStatus = { state: 'failed', omitted: omitted + list.length };
         }
         // Keep this warning in the panel so a completion toast cannot hide it.
         if (storageStatus.state === 'limited' || storageStatus.state === 'failed') queueRender();
@@ -419,10 +505,12 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         try {
             const list = JSON.parse(host.localStorage.getItem(STORE) || '[]');
             for (const item of Array.isArray(list) ? list : []) {
-                if (!item?.id || !item.key || !item.head || typeof item.body !== 'string' || sessions.size >= MAX_SESSIONS) continue;
+                if (!item?.id || !item.key || !item.head || typeof item.body !== 'string' || sessions.size >= MAX_SESSIONS || jobs.has(item.id) || sessions.get(item.key)?.job) continue;
                 const chunk = encoder.encode(item.body);
-                const job = { ...item, status: 'done', chunks: [chunk], bytes: chunk.byteLength, attached: false, detaching: false, front: null, ac: new AbortController(), restored: true };
+                const job = { ...item, status: item.status === 'stopped' ? 'stopped' : 'done', chunks: [chunk], bytes: chunk.byteLength, attached: false, detaching: false, front: null, ac: new AbortController(), restored: true };
                 delete job.body;
+                // Recovery records may be stale after a crash or failed localStorage write. Require identity reconciliation before any replay.
+                if (!job.bgWritten) job.mismatch = true;
                 jobs.set(job.id, job);
                 sessions.set(job.key, { key: job.key, avatar: job.avatar, name: job.name, chatId: job.chatId, job, unread: true, touched: job.finishedAt || 0 });
             }
@@ -438,21 +526,27 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         flushPersist(); queueRender();
     }
     // 前台已接回、已收完且确认保存过的任务才算处理完；保存失败或等待保存的必须留着。
-    const handled = job => job.attached && !job.detaching && !job.pendingDetach && job.status !== 'running' && !job.saveFailed && !job.awaitingNativeSave;
+    const handled = job => !job.commitUncertain && job.attached && !job.detaching && !job.pendingDetach && job.status !== 'running' && !!job.nativeEnded && !!job.nativeSaveConfirmed && !nativeSaveChains.has(job.key) && !nativeSaveFailures.has(job.key) && !job.saveFailed && !job.awaitingNativeSave;
     function settle() {
-        if (isGenerating() || nativeStream() || nativeSaving?.() === true) return;
+        if (isGenerating() || nativeStream() || nativeSaving?.() === true || reattachBusy || switching) return;
         for (const job of [...jobs.values()]) if (handled(job)) drop(job);
+        const job = sessions.get(current().key)?.job;
+        if (job?.attached && job.status !== 'running' && jobError(job) && !job.detaching && !job.pendingDetach && !job.commitUncertain && !nativeSaveChains.has(job.key) && !nativeSaveFailures.has(job.key) && !job.saveFailed && !job.awaitingNativeSave) { job.attached = false; job.mismatch = true; persist(); queueRender(); return; }
+        if (job?.attached && job.status !== 'running' && (job.nativeEnded || (job.finishedAt && Date.now() - job.finishedAt > 1200)) && !job.detaching && !job.pendingDetach && !job.commitUncertain && !nativeSaveChains.has(job.key) && !job.saveFailed && !job.awaitingNativeSave) {
+            // A save not seen by this hook is not proof. Try normal reconciliation, without re-emitting events.
+            if (!job.settlePending) { job.settlePending = true; void reconcileExisting(job).then(done => { if (!done && jobs.has(job.id) && !job.saveFailed) { job.attached = false; job.mismatch = true; persist(); queueRender(); } }).catch(error => logError('settle', error)).finally(() => { job.settlePending = false; }); }
+        }
     }
     function finish(job, error) {
+        if (job.finishedAt) return;
         if (job.status === 'running') job.status = 'done';
         job.finishedAt = Date.now();
         log('job:finish', { s: sid(job.key), status: job.status, http: job.head?.status ?? null, bytes: job.bytes, attached: job.attached, error: error ? String(error.name || 'Error') : null });
         const front = job.front; job.front = null;
         if (front) { try { error ? front.error(error) : front.close(); } catch { /* 原生端已取消读取 */ } }
-        if (error && !job.head) { job.failure = error; job.onFail?.(error); }
-        else if (error) job.truncated = true;
+        if (error) { job.failure = error; job.truncated = true; if (!job.head) job.onFail?.(error); }
         if (disposed) return;
-        if (job.saveFailed) persist();
+        persist();
         if (job.status === 'stopped' && !job.keepPartial) { drop(job); return; }
         if (!job.attached && !job.detaching) announce(job);
         queueRender(); later(settle, 300);
@@ -496,7 +590,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             start(c) {
                 controller = c;
                 for (const chunk of job.chunks) c.enqueue(chunk.slice());
-                if (job.status !== 'running') c.close(); else job.front = c;
+                if (job.status !== 'running') { if (job.failure || job.truncated) c.error(new Error('响应连接中断')); else c.close(); } else job.front = c;
             },
             cancel() { if (job.front === controller) job.front = null; },
         });
@@ -555,14 +649,15 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const info = arm.gen.info;
         if (current().key !== info.key) throw new Error('生成请求所属聊天已改变，已阻止发送');
         const session = ensureSession(info);
-        if (!session || session.job) return nativeFetch.call(host, input, init);
+        if (!session) return nativeFetch.call(host, input, init);
+        if (session.job) throw new Error('该会话仍有未确认的生成任务，未发出重复请求');
         const job = { id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, key: info.key, avatar: info.avatar, name: info.name, chatId: info.chatId,
             type: arm.gen.type, cont: arm.gen.cont, sig, status: 'running', chunks: [], bytes: 0, head: null, attached: true, detaching: false, front: null,
             ac: new AbortController(), baseLength: ctx().chat.length, created: false, startedAt: Date.now() };
         if (job.type === 'regenerate') job.regenOld = arm.gen.regenOld || null;
         // 滑动生成：此刻 swipe_id 指向即将生成的那一格。
         if (job.type === 'swipe') job.swipeIndex = Number(ctx().chat[job.baseLength - 1]?.swipe_id) || 0;
-        jobs.set(job.id, job); session.job = job; session.unread = false;
+        jobs.set(job.id, job); session.job = job; session.unread = false; arm.gen.jobId = job.id;
         let request;
         try { request = nativeFetch.call(host, input, { ...(init || {}), signal: job.ac.signal }); }
         catch (error) { drop(job); throw error; }
@@ -572,14 +667,15 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     function replay(job, sig, signal) {
         if (current().key !== job.key) throw new Error('回复所属聊天已改变，已阻止回放');
         releaseReplay();
-        job.attached = true; job.replaySig = sig;
+        job.attached = true; job.replaySig = sig; job.nativeEnded = false; job.nativeSaveConfirmed = false; job.nativeSaveObserved = false; if (gen) gen.jobId = job.id;
         const session = sessions.get(job.key); if (session) session.unread = false;
         queueRender();
         const same = !job.head || job.head.status >= 400 || (job.sig.path === sig.path && job.sig.src === sig.src && job.sig.stream === sig.stream);
         if (same) return serve(job, signal, () => buildResponse(job));
-        // 接口类型或流式开关与发起时不同：等完整结果后转成当前接口能读的格式。
-        return waitFor(() => job.status !== 'running' || !!signal?.aborted, 3600000, 200)
-            .then(() => serve(job, signal, () => buildResponse(job, encoder.encode(reencode(parsed(job), sig.stream)))));
+        // Never translate a captured reply into a synthetic successful protocol response.
+        job.attached = false; job.replaySig = null; job.mismatch = true;
+        persist(); queueRender();
+        throw new Error('原请求与当前接口格式不一致，已保留回复；请恢复原连接配置后处理。');
     }
     function releaseReplay() {
         const arm = replayArm; replayArm = null;
@@ -679,6 +775,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             const sequence = metaOnly ? null : (nativeSaveSequence.get(saveKey) || 0) + 1;
             if (!metaOnly) nativeSaveSequence.set(saveKey, sequence);
             const owner = sessions.get(saveKey)?.job;
+            const completedAtSave = !!owner && owner.attached && !owner.detaching && !owner.pendingDetach && owner.status !== 'running' && !jobError(owner) && current().key === saveKey && renderObserved.get(ctx().chat[ctx().chat.length - 1]) === owner.id && stableSwipeState(ctx().chat[ctx().chat.length - 1], owner.type === 'swipe');
             const note = error => {
                 if (!metaOnly && nativeSaveSequence.get(saveKey) !== sequence) return;
                 if (metaOnly && !error) return;
@@ -686,14 +783,14 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 if (error) {
                     nativeSaveFailures.set(saveKey, error);
                     if (job) {
-                        job.saveFailed = true;
+                        job.saveFailed = true; job.nativeSaveConfirmed = false; job.nativeSaveObserved = false;
                         if (current().key === saveKey) {
                             const chat = ctx().chat, last = chat[chat.length - 1];
                             if (last && !last.is_user && (job.type === 'continue' || job.type === 'swipe' || chat.length > job.baseLength)) { (last.extra ||= {}).pt_job = job.id; job.created = true; }
                         }
                         persist();
                     }
-                } else { nativeSaveFailures.delete(saveKey); if (job) { job.saveFailed = false; job.awaitingNativeSave = false; } }
+                } else { nativeSaveFailures.delete(saveKey); if (job) { job.saveFailed = false; job.awaitingNativeSave = false; if (!metaOnly && completedAtSave) job.nativeSaveObserved = true; } }
             };
             const previous = nativeSaveChains.get(saveKey) || Promise.resolve();
             const request = previous.catch(() => {}).then(() => nativeFetch.call(host, input, init)).then(response => {
@@ -760,10 +857,16 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         if (replayArm && replayArm.job.key === gen.info.key) armed = { replay: replayArm.job, until: Date.now() + ms };
         else if (gen.info.key && TYPES.includes(gen.type)) armed = { gen, until: Date.now() + ms };
     }
+    on(events.CHARACTER_MESSAGE_RENDERED, index => {
+        const job = sessions.get(current().key)?.job, message = ctx().chat[Number(index)];
+        if (job && job.attached && gen?.jobId === job.id && gen.info.key === job.key && !job.detaching && !job.pendingDetach && job.status !== 'running' && !jobError(job) && nativeReplyCandidate(job, ctx().chat, Number(index))) renderObserved.set(message, job.id);
+    });
     const generationOver = () => { later(() => { settle(); queueRender(); }, 150); };
     on(events.GENERATION_ENDED, () => {
-        building = null; log('gen:ended'); generationOver(); runDeferredSwitch();
+        building = null; if (armed?.gen === gen) armed = null; log('gen:ended'); generationOver(); runDeferredSwitch();
         const finished = gen;
+        const owner = sessions.get(current().key)?.job;
+        if (owner && owner.attached && !owner.detaching && !owner.pendingDetach && finished?.jobId === owner.id && finished.info.key === owner.key) { owner.nativeEnded = true; log('native:ended', {s:sid(owner.key), phase:taskPhase(owner)}); }
         if (!finished || finished.ended) return;
         finished.ended = true;
         later(() => {
@@ -771,7 +874,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             if (finished.info.key && finished.info.key === curKey) { fgFinishedKey = curKey; queueRender(); }
         }, 300);
     });
-    on(events.GENERATION_STOPPED, () => { building = null; lastStoppedAt = Date.now(); fgFinishedKey = null; log('gen:stopped'); generationOver(); runDeferredSwitch(); });
+    on(events.GENERATION_STOPPED, () => { if (armed?.gen === gen) armed = null; building = null; lastStoppedAt = Date.now(); fgFinishedKey = null; log('gen:stopped'); generationOver(); runDeferredSwitch(); });
     function runDeferredSwitch() {
         if (!deferredSwitch || disposed) return;
         const { target, fromKey } = deferredSwitch; deferredSwitch = null;
@@ -791,17 +894,30 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     on(events.APP_READY, () => later(() => { if (disposed) return; syncCurrent(); queueRender(); scheduleReattach(600); }, 0));
 
     // ----- 转入后台 / 切回 -----
-    async function saveCurrentChat(key) {
+    async function verifyChatMessage(key, expected) {
+        if (!expected) return;
+        const info = current();
+        if (info.key !== key) throw new Error('聊天在核对前已改变');
+        const response = await chatFile(info, '/api/chats/get');
+        if (!response.ok) throw new Error('无法核对聊天保存结果（HTTP ' + response.status + '）');
+        const data = await response.json();
+        const saved = Array.isArray(data) ? data[expected.index + 1] : null;
+        if (disposed || current().key !== key || !saved || saved.is_user || saved.is_system || !stableSwipeState(saved, expected.swipe !== null) || String(saved.mes ?? '') !== expected.text || (expected.swipeValues && (saved.swipes.length !== expected.swipeValues.length || expected.swipeValues.some((value, i) => saved.swipes[i] !== value))) || (expected.swipe !== null && Number(saved.swipe_id) !== expected.swipe) || (expected.receipt && saved.extra?.pt_finalized !== expected.receipt) || (expected.ended && saved.extra?.pt_ended !== expected.ended)) throw new Error('未确认回复已保存，原任务仍保留');
+        log('save:readback-confirmed', {s:sid(key), index:expected.index});
+    }
+    function messageSnapshot(index, message) { if (!stableSwipeState(message)) throw new Error('回复分支尚不完整，不能确认保存'); return {index, text:message.mes, swipe:message.swipe_id == null ? null : message.swipe_id, swipeValues:Array.isArray(message.swipes) ? message.swipes.slice() : null, receipt:message.extra?.pt_finalized || null, ended:message.extra?.pt_ended || null}; }
+    async function saveCurrentChat(key, expected = null) {
         if (disposed || current().key !== key) throw new Error('聊天在保存前已改变');
         await ctx().saveChat();
         while (nativeSaveChains.has(key)) await nativeSaveChains.get(key);
         if (nativeSaveFailures.has(key)) throw nativeSaveFailures.get(key);
         if (current().key !== key) throw new Error('聊天在保存途中已改变');
+        if (expected) await verifyChatMessage(key, expected);
         const job = sessions.get(key)?.job; if (job) { job.saveFailed = false; job.awaitingNativeSave = false; }
     }
     async function detach(job) {
         if (!job.attached || job.detaching) return false;
-        job.detaching = true;
+        job.detaching = true; job.nativeEnded = false; job.nativeSaveConfirmed = false; job.nativeSaveObserved = false;
         const processor = nativeStream();
         let completed = false;
         log('detach:start', { s: sid(job.key), type: job.type, bytes: job.bytes });
@@ -828,6 +944,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                     own = job.swipeIndex >= 1 && last.swipes.length >= job.swipeIndex;
                 }
                 if (own) {
+                    if (!stableSwipeState(last, job.type === 'swipe')) { log('detach:invalid-swipe-state', {s:sid(job.key), type:job.type}); throw new Error('回复分支暂未同步，保留任务等待原生处理'); }
                     job.created = true;
                     (last.extra ||= {}).pt_job = job.id;
                     await saveCurrentChat(job.key);
@@ -909,7 +1026,6 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             finally { reattachBusy = false; }
             if (disposed || switching || current().key !== job.key || session.job !== job) return;
         }
-        if (job.mismatch) return;
         if (job.attached || job.detaching || replayArm) return;
         // 聊天还在加载（消息数组暂时是空的）时先不判断，免得把“还没加载完”当成“聊天被改过”。
         if (!ctx().chat.length && job.baseLength > 0 && Date.now() - chatSeenAt < 15000) { scheduleReattach(300); return; }
@@ -917,6 +1033,9 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         if (doc.getElementById('curEditTextarea')?.offsetParent) { scheduleReattach(1500); return; }
         // 后台写入还没落盘时先等它，再按“页面里实际加载到的版本”决定怎么收尾。
         if (bgActive) { scheduleReattach(120); return; }
+        if (await reconcileExisting(job)) { render(); return; }
+        if (job.commitUncertain) return;
+        if (job.mismatch || job.saveFailed || job.awaitingNativeSave || jobError(job)) return;
         const written = markedIndex(job, 'pt_bg');
         if (written >= 0) {
             reattachBusy = true; updateHandoff();
@@ -928,7 +1047,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             // 页面加载到的不是写入后的版本。本机还留着回复全文就按原来的方式写回；
             // 没留（记录是刷新后恢复的）说明回复早已进过聊天文件，这条记录没有可写的内容了。
             job.bgWritten = false; showPending();
-            if (!job.bytes) { log('reattach:stale-record', { s: sid(job.key) }); drop(job); render(); return; }
+            if (!job.bytes) { job.bgWritten = true; job.mismatch = true; persist(); log('reattach:receipt-unverified', { s: sid(job.key) }); render(); return; }
         }
         // 聊天刚加载完酒馆会做一两次“试算提示词”，避开它正在进行的时刻。
         if (Date.now() < dryActiveUntil && !canFastWrite(job)) { scheduleReattach(250); return; }
@@ -989,7 +1108,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             }
             session.unread = false;
             if (quick && (mode === 'regenerate' || mode === 'normal') && await fastWrite(job)) { render(); return; }
-            if (disposed || current().key !== job.key || session.job !== job || job.mismatch) return;
+            if (disposed || current().key !== job.key || session.job !== job || job.mismatch || job.saveFailed) return;
             const arm = replayArm = { job, draft: '', watch: null };
             const armedAt = Date.now();
             // 盯住这次原生生成：请求发出即成功；酒馆中途放弃或卡死则收拾现场，不让切换一直被挡住。
@@ -1018,7 +1137,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         return String(text).trim();
     }
     function canFastWrite(job) {
-        return settings.fastWriteBack !== false && (job.type === 'normal' || job.type === 'regenerate')
+        return settings.safeNativeCommit === false && settings.fastWriteBack !== false && (job.type === 'normal' || job.type === 'regenerate')
             && job.status !== 'running' && !jobError(job)
             && typeof nativeCore?.saveReply === 'function' && typeof nativeCore?.cleanUpMessage === 'function';
     }
@@ -1026,10 +1145,12 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const got = parsed(job);
         if (!got.text && !got.reasoning) return false;
         const c = ctx(), before = c.chat.length;
+        let nativeProcessed = false;
         try {
             const clean = nativeClean(got.text, false), reasoning = nativeReasoning(got.reasoning);
             if (nativeCore.saveReply.length >= 2) await nativeCore.saveReply('normal', clean, false, '', [], reasoning);
             else await nativeCore.saveReply({ type: 'normal', getMessage: clean, reasoning });
+            nativeProcessed = true;
             await saveCurrentChat(job.key);
             log('reattach:fast', { s: sid(job.key), len: ctx().chat.length });
             job.saveFailed = false; drop(job);
@@ -1043,7 +1164,9 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 const last = ctx().chat[ctx().chat.length - 1];
                 if (last && !last.is_user) {
                     (last.extra ||= {}).pt_bg = job.id; last.extra.pt_bg_type = job.type;
-                    job.created = true; job.saveFailed = true; job.finalizedMessage = last; job.finalizationKey = job.key;
+                    job.created = true; job.saveFailed = true;
+                    if (nativeProcessed) { job.finalizedMessage = last; job.finalizationKey = job.key; last.extra.pt_finalized = job.id; }
+                    else job.mismatch = true;
                 } else job.mismatch = true;
                 const session = sessions.get(job.key); if (session) session.unread = true; persist(); render();
             }
@@ -1052,7 +1175,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     }
 
     // ===== 后台写入：回复收完（以及生成途中定时）直接存进那份没打开的聊天文件 =====
-    const bgEnabled = () => isOn() && settings.backgroundWrite !== false && !bgBlocked;
+    const bgEnabled = () => isOn() && settings.safeNativeCommit === false && settings.backgroundWrite !== false && !bgBlocked;
     function bgEligible(job, final) {
         if (disposed || !bgEnabled() || !jobs.has(job.id) || job.bgSkip) return false;
         if (job.attached || job.detaching || job.pendingDetach || job.mismatch) return false;
@@ -1180,17 +1303,21 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const swipeIndex = Number.isInteger(job?.swipeIndex) ? job.swipeIndex : Number(meta.pt_bg_swipe);
         const kind = type === 'swipe' ? 'swipe' : type === 'continue' ? 'continue' : 'normal';
         const who = job ? sid(job.key) : sid(key);
-        const emit = async (name, ...args) => { if (!name) return; try { await emitter.emit(name, ...args); } catch (error) { logError('finalize:' + name, error); } };
+        const finalizeId = job?.id || meta.pt_bg;
+        const emitEnded = async () => { if (isLast && endedMessages.get(message) !== finalizeId && message.extra?.pt_ended !== finalizeId) { endedMessages.set(message, finalizeId); await emit(events.GENERATION_ENDED, ctx().chat.length); (message.extra ||= {}).pt_ended = finalizeId; } };
+        const assertOwner = () => { if (disposed || current().key !== key || c.chat[index] !== message || (job && job.key !== key)) throw new Error('聊天在后处理途中被切换'); };
+        const emit = async (name, ...args) => { if (!name) return; try { assertOwner(); await emitter.emit(name, ...args); assertOwner(); } catch (error) { if (job) job.commitUncertain = true; if (message && c.chat[index] === message && current().key === key) (message.extra ||= {}).pt_commit_uncertain = finalizeId; logError('finalize:' + name, error); throw error; } };
         let touched = false;
         try {
             if (!message || message.is_user) throw new Error('找不到要收尾的消息');
-            if ((job?.finalizedMessage === message && job.finalizationKey === key) || finalizedMessages.has(message)) {
+            assertOwner();
+            if (job?.commitUncertain || (finalizeId && meta.pt_commit_uncertain === finalizeId)) throw new Error('上次后处理结果不确定，已停止重复执行');
+            if ((job?.finalizedMessage === message && job.finalizationKey === key) || (finalizeId && finalizedMessages.get(message) === finalizeId) || (finalizeId && meta.pt_finalized === finalizeId)) {
                 const retryMeta = { ...message.extra };
                 for (const field of ['pt_bg', 'pt_job', 'pt_bg_type', 'pt_bg_swipe', 'pt_bg_r']) delete message.extra[field];
-                try { await saveCurrentChat(key); }
+                try { await emitEnded(); await saveCurrentChat(key, messageSnapshot(index, message)); }
                 catch (error) { Object.assign(message.extra, retryMeta); throw error; }
                 if (job) { job.saveFailed = false; if (session) session.unread = false; drop(job); } showPending();
-                if (isLast) await emit(events.GENERATION_ENDED, ctx().chat.length);
                 return;
             }
             hidePending(index, 10000);
@@ -1216,9 +1343,10 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 }
             } catch { /* 计数失败不影响收尾 */ }
             // 顺序与酒馆收到一条回复时相同：先“收到消息”（脚本可在此改内容），再渲染，再“已渲染”。
+            assertOwner();
             if (isLast) await emit(events.MESSAGE_RECEIVED, index, kind);
             if (disposed || current().key !== key || c.chat[index] !== message) throw new Error('聊天在处理途中被切换');
-            try { c.updateMessageBlock?.(index, message); } catch (error) { logError('finalize:render', error); }
+            try { c.updateMessageBlock?.(index, message); } catch (error) { if (job) job.commitUncertain = true; message.extra.pt_commit_uncertain = finalizeId; throw error; }
             await emit(isLast ? events.CHARACTER_MESSAGE_RENDERED : events.MESSAGE_UPDATED, ...(isLast ? [index, kind] : [index]));
             // 脚本可能在上面的事件里改了正文：把当前这一格滑动和它的附加信息同步成最终内容。
             if (Array.isArray(message.swipes) && message.swipes.length) {
@@ -1227,14 +1355,18 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 if (Array.isArray(message.swipe_info)) message.swipe_info[at] = { send_date: message.send_date, gen_started: message.gen_started, gen_finished: message.gen_finished, extra: structuredClone(message.extra) };
             }
             showPending();
-            finalizedMessages.add(message);
+            if (finalizeId) finalizedMessages.set(message, finalizeId);
+            if (finalizeId) message.extra.pt_finalized = finalizeId;
             if (job) { job.finalizedMessage = message; job.finalizationKey = key; }
-            await saveCurrentChat(key);
+            await emitEnded();
+            if (Array.isArray(message.swipe_info) && Number.isInteger(Number(message.swipe_id)) && message.swipe_info[Number(message.swipe_id)]) message.swipe_info[Number(message.swipe_id)].extra = structuredClone(message.extra);
+            if (disposed || current().key !== key || c.chat[index] !== message) throw new Error('聊天在收尾途中被切换');
+            await saveCurrentChat(key, messageSnapshot(index, message));
             log('bg:finalized', { s: who, index, last: isLast, type, orphan: !job });
             if (job) { if (session) session.unread = false; drop(job); }
-            if (isLast) await emit(events.GENERATION_ENDED, ctx().chat.length);
         } catch (error) {
             logError('bg-finalize', error);
+            if (touched && job && (disposed || current().key !== key || c.chat[index] !== message)) job.commitUncertain = true;
             showPending();
             // Keep the response until its final save is confirmed. Native saveChat
             // may resolve after swallowing a failed HTTP request.
@@ -1261,7 +1393,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             if (current().key === job.key && job.type !== 'swipe' && job.type !== 'continue' && ctx().chat.length === job.baseLength) job.created = false;
         } catch { /* keep as is */ }
         job.retries = (job.retries || 0) + 1;
-        if (job.retries >= 2 || job.type === 'swipe' || job.type === 'continue') {
+        if (job.retries >= 1 || job.type === 'swipe' || job.type === 'continue') {
             job.mismatch = true; session.unread = true;
             notify(`${cardLabel(job.key, job.name)}的后台回复没能自动写入。可在并行面板里点“…”直接写入原消息、复制或丢弃。`);
         } else scheduleReattach(1500);
@@ -1465,15 +1597,66 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         try { const chat = ctx().chat; for (let i = chat.length - 1; i >= 0; i--) if (chat[i]?.extra?.[field] === job.id) return i; } catch { /* not ready */ }
         return -1;
     }
+    async function reconcileExisting(job) {
+        if (disposed || current().key !== job.key || job.status === 'running' || job.detaching || job.pendingDetach || jobError(job) || nativeSaveChains.has(job.key) || nativeSaveFailures.has(job.key) || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true) return false;
+        const c = ctx(), receipt = receiptIndex(job, c.chat), last = c.chat.length - 1;
+        const observed = job.nativeEnded && renderObserved.get(c.chat[last]) === job.id && nativeReplyCandidate(job, c.chat, last);
+        const index = receipt >= 0 ? receipt : observed ? last : confirmedReplyIndex(job, c.chat, parsed(job).text);
+        if (index < 0) return false;
+        const message = c.chat[index], marked = message.extra?.pt_job === job.id;
+        // A detached partial marker is not proof of rendering; do not skip its post-processing.
+        if (job.commitUncertain || message.extra?.pt_commit_uncertain || (marked && receipt < 0 && renderObserved.get(message) !== job.id && job.finalizedMessage !== message)) return false;
+        const oldExtra = message.extra?.pt_job;
+        reattachBusy = true;
+        try {
+            // HTTP success alone is not proof that the message is in the durable chat.
+            // For a native completion, first verify the stored message; do not re-run generation or rendering.
+            if (observed && job.nativeSaveObserved && !marked) {
+                await verifyChatMessage(job.key, messageSnapshot(index, message));
+                if (disposed || current().key !== job.key || c.chat[index] !== message || sessions.get(job.key)?.job !== job) return false;
+                job.nativeSaveConfirmed = true;
+                log('reply:native-readback-confirmed', {s:sid(job.key), index});
+                drop(job); return true;
+            }
+            if (observed) { (message.extra ||= {}).pt_finalized = job.id; message.extra.pt_ended = job.id; }
+            if (marked) delete message.extra.pt_job;
+            await saveCurrentChat(job.key, messageSnapshot(index, message));
+            if (disposed || current().key !== job.key || c.chat[index] !== message || sessions.get(job.key)?.job !== job) return false;
+            log('reply:already-present', { s: sid(job.key), index });
+            drop(job); return true; // Never emit generation/render events again for this message.
+        } catch (error) {
+            if (marked && c.chat[index] === message) (message.extra ||= {}).pt_job = oldExtra;
+            job.saveFailed = true; persist(); logError('reply-reconcile', error); return true;
+        } finally { reattachBusy = false; }
+    }
+    // Failed/stale detached tasks may be acknowledged without modifying native chat or replaying a response.
+    // Save an independent backup first. No eviction, no auto-send, no automatic retry.
+    function archiveDetached(job) {
+        if (!job || job.commitUncertain || job.status === 'running' || job.attached || job.detaching || job.pendingDetach || job.bgWritten || job.bgQueued || bgActive || job.saveFailed || job.awaitingNativeSave || nativeSaveFailures.has(job.key) || nativeSaveChains.has(job.key) || current().key !== job.key || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true || !ctx().chat.length || doc.getElementById('curEditTextarea')?.offsetParent || markedIndex(job, 'pt_bg') >= 0 || markedIndex(job) >= 0) return false;
+        try {
+            const old = JSON.parse(host.localStorage.getItem(ARCHIVE) || '[]');
+            if (!Array.isArray(old)) throw new Error('备份格式异常');
+            const error = jobError(job);
+            const item = { id: job.id, key: job.key, finishedAt: job.finishedAt, archivedAt: Date.now(), error, body: error ? '' : bodyText(job) };
+            const next = JSON.stringify([...old.filter(x => x.id !== job.id), item]);
+            if (next.length > STORE_LIMIT) throw new Error('备份空间已满');
+            host.localStorage.setItem(ARCHIVE, next);
+            if (host.localStorage.getItem(ARCHIVE) !== next) throw new Error('备份校验失败');
+            drop(job); log('reply:archived', { s: sid(job.key), failed: !!error }); return true;
+        } catch (error) { logError('reply-archive', error); notify('无法安全保留旧任务，未释放：' + shortError(error)); return false; }
+    }
     async function writeDirect(job) {
         let writtenIndex = -1;
         try {
             if (current().key !== job.key) { notify('请先切到这份聊天再写入。'); return; }
+            if (job.commitUncertain || jobError(job)) { notify('请求失败、未完成或上次提交结果不确定，不能重复写入。'); return; }
+            if (await reconcileExisting(job)) return;
             if (isGenerating() || nativeStream() || nativeSaving?.() === true || job.pendingDetach) { notify('酒馆正在生成或处理回复，请等它结束再写入。'); return; }
             const c = ctx(), index = markedIndex(job), got = parsed(job), text = String(got.text || '').trim();
             if (index < 0 || !text) { notify('没有找到可写入的位置或文本，可以改用“复制回复”。'); return; }
             writtenIndex = index;
             const message = c.chat[index];
+            if (message.extra?.pt_finalized === job.id) { await saveCurrentChat(job.key, messageSnapshot(index, message)); drop(job); return; }
             const full = job.type === 'continue' && job.cont ? job.cont.mes + got.text : text;
             if (job.type === 'swipe' && Array.isArray(message.swipes)) {
                 const slot = message.swipes.length > job.swipeIndex ? job.swipeIndex : message.swipes.push(full) - 1;
@@ -1486,9 +1669,10 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             message.extra ||= {};
             if (got.reasoning && !message.extra.reasoning) message.extra.reasoning = got.reasoning;
             delete message.extra.pt_job;
-            try { c.updateMessageBlock?.(index, message); } catch (error) { logError('write-direct:render', error); }
-            try { if (events.MESSAGE_UPDATED) await emitter.emit(events.MESSAGE_UPDATED, index); } catch (error) { logError('write-direct:event', error); }
-            await saveCurrentChat(job.key);
+            try { c.updateMessageBlock?.(index, message); } catch (error) { job.commitUncertain = true; throw error; }
+            try { if (events.MESSAGE_UPDATED) await emitter.emit(events.MESSAGE_UPDATED, index); } catch (error) { job.commitUncertain = true; throw error; }
+            message.extra.pt_finalized = job.id;
+            await saveCurrentChat(job.key, messageSnapshot(index, message));
             log('write-direct', { s: sid(job.key), index, type: job.type });
             drop(job);
             notify('已把完整回复写入原来那条消息。');
@@ -1505,9 +1689,9 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const job = session.job;
         if (session.key === current().key && (!job || (job.attached && !job.pendingDetach))) { try { ctx().stopGeneration(); } catch (error) { notify(`停止失败：${shortError(error)}`); } return; }
         if (job?.status === 'running') {
-            if (!job.head) { drop(job, { abort: true }); notify('已停止，这次回复还没有收到内容。'); return; }
+            if (!job.head) { job.status = 'stopped'; job.failure = new Error('用户停止生成'); job.finishedAt = Date.now(); try { job.ac.abort(); } catch {} persist(); queueRender(); notify('已停止，这次回复还没有收到内容。'); return; }
             // 保留已收到的部分，切回后照常写入。
-            job.keepPartial = true; job.status = 'done';
+            job.keepPartial = true; job.status = 'stopped';
             try { job.ac.abort(); } catch { /* ignore */ }
         }
         queueRender();
@@ -1521,6 +1705,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         }
     }
     function copyJob(job) {
+        if (jobError(job)) { notify('请求未完整成功，请查看错误记录。'); return; }
         const { text, reasoning } = parsed(job);
         return copyText(text || reasoning || bodyText(job), '已复制回复文本。');
     }
@@ -1535,9 +1720,9 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             group: !!current().group, current: sid(curKey),
             state: { ...genState(), switching, switchingForMs: switching ? Date.now() - switchingSince : 0, reattachBusy, replayArmed: !!replayArm, fetchArmed: !!armed, parallelOn: isOn(), fetchHooked: host.fetch === parallelFetch, hasPromptEvent: !!events.GENERATE_AFTER_DATA, launcherSide, panelOpen, drafts: drafts.size },
             replyStorage: { ...storageStatus },
-            backgroundWrite: { enabled: settings.backgroundWrite !== false, progress: settings.backgroundProgress === true, blocked: bgBlocked, active: bgActive, fast: canFastWrite({ type: 'normal', status: 'done' }) },
+            backgroundWrite: { safeNativeCommit: settings.safeNativeCommit !== false, enabled: bgEnabled(), progress: settings.backgroundProgress === true, blocked: bgBlocked, active: bgActive, fast: settings.safeNativeCommit === false && settings.fastWriteBack !== false },
             sessions: [...sessions.values()].map(s => ({ s: sid(s.key), here: s.key === curKey, unread: s.unread,
-                job: s.job ? { type: s.job.type, status: s.job.status, attached: s.job.attached, detaching: s.job.detaching, http: s.job.head?.status ?? null, bytes: s.job.bytes, created: s.job.created, mismatch: !!s.job.mismatch } : null })),
+                job: s.job ? { type: s.job.type, phase: taskPhase(s.job), status: s.job.status, commitUncertain: !!s.job.commitUncertain, attached: s.job.attached, detaching: s.job.detaching, http: s.job.head?.status ?? null, bytes: s.job.bytes, created: s.job.created, mismatch: !!s.job.mismatch } : null })),
             errors, log: logs.map(entry => entry.length > 2 ? `${entry[0]} ${entry[1]} ${JSON.stringify(entry[2])}` : `${entry[0]} ${entry[1]}`),
         };
     }
@@ -1918,6 +2103,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     }
     function stateOf(session, detail = true) {
         const job = session.job, here = session.key === curKey;
+        if (job?.commitUncertain) return { state: 'error', label: '后处理结果不确定 · 已保留，禁止重复执行' };
+        if (job?.saveFailed || job?.awaitingNativeSave) return { state: 'error', label: '回复保存尚未确认 · 数据已保留' };
         if (job?.status === 'running') {
             if (!detail) return { state: 'busy', busy: true, label: '' };
             if (here && job.attached && !job.detaching && !job.pendingDetach) return { state: 'busy', busy: true, label: '正在回复…' };
@@ -1926,8 +2113,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             return { state: 'busy', busy: true, label: got.text ? `后台生成中 · 已收到 ${got.text.length} 字` : got.reasoning ? `后台生成中 · 正在思考（${got.reasoning.length} 字）` : '后台生成中 · 等待首个字' };
         }
         if (job && (!job.attached || job.detaching || job.pendingDetach)) {
-            if (job.mismatch) return { state: 'error', label: '未自动写入 · 点右侧“…”处理' };
-            if (jobError(job)) return { state: 'error', label: '生成失败 · 切回查看原因' };
+            if (jobError(job)) return { state: 'error', label: '生成失败 · 保留记录后可重新发送' };
+            if (job.mismatch) return { state: 'error', label: '旧任务待核对 · 可保留记录后继续' };
             if (job.bgWritten) return { state: 'done', label: here ? '正在收尾…' : job.truncated ? '已中断 · 已收到的部分已存入聊天' : '已完成 · 已存入聊天，切回即可看' };
             return { state: 'done', label: here ? '正在写回…' : job.truncated ? '已中断 · 切回写入已收到的部分' : '已完成 · 点击切回查看' };
         }
@@ -2070,8 +2257,9 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             if (controlsKey === session.key) {
                 const controls = element('div', 'pt-actions');
                 if (status.busy) controls.append(button('停止生成', () => stopSession(session)));
-                if (job && !job.attached && job.status !== 'running' && job.head && job.mismatch && here && markedIndex(job) >= 0) controls.append(button('直接写入原消息', () => void writeDirect(job)));
-                if (job && !job.attached && job.status !== 'running' && job.head && job.bytes > 0) controls.append(button('复制回复', () => void copyJob(job)));
+                if (job && !job.attached && job.status !== 'running' && job.head && job.mismatch && here && !jobError(job) && markedIndex(job) >= 0) controls.append(button('直接写入原消息', () => void writeDirect(job)));
+                if (job && !job.attached && job.status !== 'running' && here && (job.mismatch || jobError(job))) controls.append(button(jobError(job) ? '保留错误并释放任务' : '保留未写入回复并释放任务（不会加入聊天）', () => { if (archiveDetached(job)) { notify('旧任务已保留，不再占用会话。请正常发送。'); render(); } }));
+                if (job && !job.attached && job.status !== 'running' && job.head && job.bytes > 0 && !jobError(job)) controls.append(button('复制回复', () => void copyJob(job)));
                 if (job && !job.attached && !job.bgWritten) { const discard = confirmButton('丢弃回复', '再点一次确认丢弃', 'discard:' + session.key, () => drop(job, { abort: true })); discard.classList.add('pt-danger'); controls.append(discard); }
                 if (job?.bgWritten && !here) controls.append(element('span', 'pt-muted', '回复已存入聊天，切回即可看'));
                 if (!here) controls.append(job && !job.bgWritten ? confirmButton('关闭会话', job.status === 'running' ? '后台回复会被丢弃，再点确认' : '未写回的回复会被丢弃，再点确认', 'close:' + session.key, () => closeSession(session)) : button('关闭会话', () => closeSession(session)));
@@ -2081,6 +2269,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             list.append(card);
         }
         const footer = element('div', 'pt-footer');
+        try { const count = JSON.parse(host.localStorage.getItem(ARCHIVE) || '[]').length; if (count) panel.append(button('复制已保留任务记录（' + count + '）', () => void copyText(host.localStorage.getItem(ARCHIVE) || '[]', '已复制本地备份，请注意隐私。'))); } catch { /* 保留原始备份 */ }
         footer.append(button('退出并行', () => setEnabled(false)), element('span', '', `v${VERSION}`), button('设置', () => { menuOpen = !menuOpen; render(); })); panel.append(footer);
         if (menuOpen) {
             const menu = element('div', 'pt-menu');
@@ -2244,17 +2433,19 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const wantsGeneration = event.type === 'click'
             ? event.target?.closest?.('#send_but, #option_regenerate, #option_continue, #mes_continue, #chat .swipe_right')
             : enterSend;
-        const job = isOn() ? sessions.get(current().key)?.job : null;
+        let job = isOn() ? sessions.get(current().key)?.job : null;
+        if (wantsGeneration && job && handled(job) && !isGenerating() && !nativeStream() && nativeSaving?.() !== true) { drop(job); job = null; }
         const nativeReplayClick = event.type === 'click' && !event.isTrusted && !!replayArm && replayArm.job === job;
         if (wantsGeneration && !nativeReplayClick) {
             try { profile?.prepareSend?.(); }
             catch (error) { event.preventDefault(); event.stopImmediatePropagation(); notify(shortError(error)); return; }
         }
+        if (wantsGeneration && !nativeReplayClick && job?.commitUncertain) { event.preventDefault(); event.stopImmediatePropagation(); notify('上次消息后处理结果尚未确认，已保留回复，避免重复处理。'); return; }
         if (wantsGeneration && !nativeReplayClick && (nativeSaveFailures.has(current().key) || job?.saveFailed || job?.awaitingNativeSave)) {
             event.preventDefault(); event.stopImmediatePropagation();
             const key = current().key;
             notify('这份回复尚未保存，正在重试保存；成功后可再次发送。');
-            void saveCurrentChat(key).then(() => { settle(); queueRender(); }, error => notify('保存重试失败，回复已保留：' + shortError(error)));
+            void saveCurrentChat(key).then(() => { settle(); scheduleReattach(50); queueRender(); }, error => notify('保存重试失败，回复已保留：' + shortError(error)));
             return;
         }
         if (wantsGeneration && isOn() && !nativeReplayClick && (switching || reattachBusy || job?.pendingDetach || (!isGenerating() && nativeStream()))) {
@@ -2263,13 +2454,18 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             notify('正在切换或处理回复，请稍后再发送；输入内容会保留。');
             return;
         }
+        if (wantsGeneration && job?.attached && job.status !== 'running' && !nativeReplayClick) { event.preventDefault(); event.stopImmediatePropagation(); settle(); notify('正在确认上一条回复的保存结果；输入内容已保留。'); return; }
         if (wantsGeneration && job && !job.attached && !nativeReplayClick) {
+            if (jobError(job) && archiveDetached(job)) {
+                if (sendClick || enterSend) sendIntentAt = Date.now();
+                notify('旧任务记录已保留，继续正常发送。'); return;
+            }
             event.preventDefault(); event.stopImmediatePropagation();
             log('send:blocked-pending-reply', { s: sid(job.key), replay: !!replayArm, mismatch: !!job.mismatch });
-            if (!job.mismatch) {
+            if (!job.mismatch && !jobError(job)) {
                 scheduleReattach(50);
                 notify('这份聊天的后台回复正在接回，请稍后再发送；仍可切换其他会话。');
-            } else notify('这份聊天的后台回复尚未处理，请先写入或丢弃；也可先复制备份，仍可切换其他会话。');
+            } else { notify('正在核对已显示的回复；未确认的旧任务可保留记录后释放，无需丢弃。'); scheduleReattach(50); }
             return;
         }
         if (sendClick || enterSend) sendIntentAt = Date.now();
