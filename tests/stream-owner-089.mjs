@@ -115,6 +115,11 @@ function streamHarness() {
 }
 function release() { return Object.assign(new DOMException('done','AbortError'),{twintailRelease:true}); }
 {
+    const h=streamHarness(),job=h.start({errorText:'缺少结束原因'}),a=await h.attach(job);
+    await a.response.text(); a.ac.abort();
+    check('reader cleanup cannot drop retained partial bytes',!h.drops.length&&h.jobs.get(job.id)===job);
+}
+{
     const h=streamHarness(), job=h.start(), a=await h.attach(job);
     check('finished foreground bytes',await a.response.text()==='Rain.');
     a.ac.abort(release());

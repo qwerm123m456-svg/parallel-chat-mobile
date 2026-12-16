@@ -1,4 +1,4 @@
-# Regression and Android acceptance — v0.8.14 candidate
+# Regression and Android acceptance — v0.8.15 candidate
 
 ## Automated gate
 Run from the repository root with Node.js 22 or later:
@@ -7,7 +7,7 @@ Run from the repository root with Node.js 22 or later:
 node tests/run-regression.mjs
 ```
 
-Expected baseline: 16 suites, at least 590 checks. Any nonzero exit, missing required suite, mismatched version, syntax error, or timeout is a failed gate. These suites run with simulated host dependencies, not a live model or Android runtime. They are not evidence of Android compatibility.
+The baseline is 17 suites with at least 894 checks. Any nonzero exit, missing required suite, mismatched version, syntax error, or timeout is a failed gate. These suites use simulated host dependencies. Android compatibility requires separate device testing.
 
 For the browser suites, use local Playwright and Chrome. Skip the `chrome` argument when using Playwright's bundled Chromium.
 
@@ -16,7 +16,10 @@ node tests/browser-stream-smoke.mjs chrome
 node tests/browser-parallel-live.mjs chrome
 node tests/browser-chat-tools.mjs chrome
 node tests/browser-pending-review.mjs chrome
+node tests/browser-stream-review.mjs chrome
 ```
+
+With the original 0.8.14 commit available locally, add `--measure-814` to the last command to measure two idle ticks against that release. The new suite counts attribute mutations and geometry reads inside the launcher and badge. It also verifies synthetic load bursts, local storage failures, saved drafts, stale clicks, and manual release. These checks measure DOM work in Chrome. They cannot establish why a particular Android frame moved.
 
 ## Real host acceptance (not yet performed)
 Use a separate test installation or disposable test chats with ordinary neutral prompts. Keep the actual model/connection settings consistent, and use the same prompt per paired trial. Do not alter safety settings, request payloads, or provider responses. Do not use personal conversation content. Preserve genuine provider error and refusal outcomes.
@@ -30,6 +33,10 @@ Use a separate test installation or disposable test chats with ordinary neutral 
 
 7. With no active generations, verify the four world book sources, a per-chat addition, and a local pause. Reopen a second test chat and check its own sources. Test import and editing on a disposable book only.
 8. For a completed late swipe, leave and reopen the same chat. Verify the final branch and earlier branches are unchanged. If an older pending task asks for branch confirmation, verify the time and branch before confirming. Expect a fresh read and no new generation or chat write. Keep ambiguous records pending.
+9. On a test chat with a naturally occurring incomplete stream, verify the panel does not show a completed reply. A missing finish reason must stay distinct from an explicit refusal. Do not resend refused requests. Test injected failures only in the offline suites.
+10. Compare the displayed and saved message for any structured result. Count a structured field only as evidence of receipt. Do not execute any tool calls. Use the same task and chat identity for the entire check.
+11. In a disposable test chat, try to send a new draft with a retained failed job. Check that the correct controls open. Cancel once, then confirm release only when the test fragment can be discarded. Check the draft and all branches, including after leaving the app and returning. No automatic request should occur.
+12. Compare the expanded and docked launcher at rest, while scrolling and during generation. Check badge positions on rotation. If a repeated frame load is visible, collect the timestamp, frame category, local message index and counter deltas. Avoid sharing private screenshots.
 
 ## Evidence per trial
 Record app/extension versions, test case, anonymous task ID, optional host trace ID, transport events, HTTP status, recognized finish reasons, whether a native message was shown, whether its matching stored record was read back, and the final panel label. Do not include prompt, reply text, credentials, or raw request/response payload. Keep unknown outcomes unknown.

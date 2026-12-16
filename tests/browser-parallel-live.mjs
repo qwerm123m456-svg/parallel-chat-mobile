@@ -9,7 +9,7 @@ const lore=readFileSync(new URL('../chat-lore.js',import.meta.url),'utf8');
 const cards=readFileSync(new URL('../card-folding.js',import.meta.url),'utf8');
 const browser=await chromium.launch({headless:true,channel:process.argv[2]||undefined});
 try {
-    for(const mode of ['before-headers','mid-stream','late-reader','changed-preset','tool-only','stop-card','replaced-instance','swipe','interrupted','late-swipe','reset']){
+    for(const mode of ['before-headers','mid-stream','late-reader','changed-preset','tool-only','stop-card','replaced-instance','swipe','interrupted','late-swipe','reset','no-reason','tail-filter']){
         const page=await browser.newPage({offline:true,serviceWorkers:'block',viewport:{width:390,height:800}});
         const errors=[];
         page.on('pageerror',e=>errors.push(e.message));
@@ -86,6 +86,10 @@ try {
                 const transform=new TransformStream({transform(bytes,ctrl){
                     const chunk=new TextDecoder().decode(bytes);
                     const finish=chunk==='end', tools=mode==='tool-only'&&id===0;
+                    if(id===0 && mode==='no-reason' && finish){
+                        ctrl.enqueue(encoder.encode('data: [DONE]\n\n'));
+                        return;
+                    }
                     if((mode==='interrupted'||mode==='reset') && id===0){
                         const error=mode==='reset'?'Connection reset by peer (os error 104)':'响应读取中断：连接断开';
                         const frame=finish
@@ -96,6 +100,7 @@ try {
                         return;
                     }
                     const delta=tools?{tool_calls:[{function:{name:'weather',arguments:'{}'}}]}:finish?{}:{content:preset+chunk};
+                    if(mode==='tail-filter'&&id===0&&finish)delta.content='[API 错误]\nOpenAI Responses response incomplete: content_filter';
                     const f={choices:[{delta,finish_reason:finish?(tools?'tool_calls':'stop'):null}]};
                     ctrl.enqueue(encoder.encode('data: '+JSON.stringify(f)+'\n\n'+(finish?'data: [DONE]\n\n':'')));
                 }});
@@ -209,11 +214,17 @@ try {
             if(mode==='tool-only')check(!saved[0]&&details()[0].job?.displayCode==='tool_call_no_text','tool classified as text');
             else if(mode==='interrupted')check(!saved[0]&&details()[0].job?.displayCode==='response_interrupted','interruption written as text');
             else if(mode==='reset')check(!saved[0]&&details()[0].job?.displayCode==='connection_reset','reset written as text');
+            else if(mode==='no-reason'||mode==='tail-filter'){
+                const expected=mode==='no-reason'?'stream_unconfirmed':'request_error';
+                check(!saved[0]&&details()[0].job?.displayCode===expected&&details()[0].job?.phase===(mode==='no-reason'?'stream_unconfirmed':'failed'),'unsafe fragment accepted');
+                check(turns.at(-1).id===2 && turns.length===6,'unexpected host generation');
+                check(chats[0].length===1&&!writes.includes(0),'invalid task edited the chat');
+            }
             else await until(()=>!details()[0].job,'A readback missing');
             await select(1);await until(()=>!details()[1].job,'B readback missing');
             await select(2);await until(()=>!details()[2].job,'C readback missing');
             for(let n=0;n<3;n++){
-                if(['tool-only','interrupted','reset'].includes(mode)&&!n)continue;
+                if(['tool-only','interrupted','reset','no-reason','tail-filter'].includes(mode)&&!n)continue;
                 const expected=(mode==='mid-stream'&&n===0?'a1':'')+presets[n]+'2';
                 check(saved[n]?.[1].mes===expected&&saved[n].length===2,'mismatched message or duplicate');
                 if(swipe){

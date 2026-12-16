@@ -4,7 +4,7 @@ const COPY = 'data-pt-card-copy';
 const WRAPPER = '.xiaobaix-iframe-wrapper';
 const HOST = '.TH-render';
 const FRAME = 'iframe[id^="TH-message--"]';
-const CANDIDATE = HOST + ',' + WRAPPER + ',iframe';
+const CANDIDATE = [HOST, WRAPPER, FRAME, 'iframe.xiaobaix-iframe'].join(',');
 const KINDS = ['optionsList', 'sscBody'];
 
 function cardInside(frame) {
@@ -58,6 +58,11 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
     const enabled = () => settings.foldDuplicateCards !== false;
     const tracked = new Map();
     const pending = new Set();
+    // Count load events without retaining frames, IDs, URLs, text or page contents.
+    // A message can repeatedly replace its frame, so count both nodes and loads.
+    const activity = new WeakMap(), frames = new WeakSet();
+    const stats = { loads:0, nodes:0, scans:0, coalesced:0, busiest:null };
+    let delayed = null;
     let root = null, timer = null, disposed = false;
     const live = () => !disposed && isOn() && enabled();
     const visible = frame => {
@@ -78,10 +83,28 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
     function flush() {
         timer = null;
         if (!live()) return;
+        const deferred = [];
         for (const msg of tracked.keys()) if (!root?.contains(msg)) restore(msg);
         for (const msg of pending) {
+            pending.delete(msg);
             if (!root?.contains(msg)) continue;
+            const active = activity.get(msg);
+            if (active) {
+                const now = host.performance.now();
+                if (active.loads > 5 && now - active.start < 1000 && now - active.scan < 250) {
+                    stats.coalesced++;
+                    // Only defer our own comparison. Never block the original load.
+                    if (delayed === null) delayed = host.setTimeout(() => {
+                        delayed = null;
+                        if (pending.size && timer === null) flush();
+                    }, 250);
+                    deferred.push(msg);
+                    continue;
+                }
+                active.scan = now;
+            }
             const old = tracked.get(msg);
+            stats.scans++;
             const next = inspectCards(msg, visible);
             for (const wrapper of old?.copies ?? []) if (!next.copies.has(wrapper)) wrapper.removeAttribute(COPY);
             for (const wrapper of next.copies) if (!wrapper.hasAttribute(COPY)) wrapper.setAttribute(COPY, '');
@@ -90,7 +113,7 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
             if (next.pairs) tracked.set(msg, next);
             else tracked.delete(msg);
         }
-        pending.clear();
+        for (const msg of deferred) pending.add(msg);
     }
     function schedule(node) {
         if (!live()) return;
@@ -114,13 +137,35 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
             }
         }
     });
-    const loaded = event => { if (event.target?.matches?.('iframe')) schedule(event.target); };
+    const loaded = event => {
+        const frame = event.target;
+        if (!live() || !frame?.matches?.('iframe')) return;
+        const msg = frame.closest('.mes_text');
+        if (!msg) return;
+        const now = host.performance.now();
+        let entry = activity.get(msg);
+        if (!entry || now - entry.start >= 1000) {
+            entry = { start:now, loads:0, scan:entry?.scan ?? -Infinity, seen:new WeakSet(), nodes:0, helper:0, xiaobai:0, other:0 };
+            activity.set(msg,entry);
+        }
+        if (!frames.has(frame)) { frames.add(frame); stats.nodes++; }
+        if (!entry.seen.has(frame)) { entry.seen.add(frame); entry.nodes++; }
+        const kind = frame.matches(FRAME) ? 'helper' : frame.matches('.xiaobaix-iframe') ? 'xiaobai' : 'other';
+        entry[kind]++; entry.loads++; stats.loads++;
+        if (entry.loads >= (stats.busiest?.loads ?? 0)) {
+            const index = msg.closest('.mes[mesid]')?.getAttribute('mesid');
+            stats.busiest = { at:Date.now(), windowMs:1000, message:/^\d{1,7}$/.test(index) ? Number(index) : null,
+                loads:entry.loads, nodes:entry.nodes, helper:entry.helper, xiaobai:entry.xiaobai, other:entry.other };
+        }
+        if (kind !== 'other') schedule(msg);
+    };
     function reset() {
         observer.disconnect(); resize?.disconnect();
         root?.removeEventListener('load', loaded, true);
         for (const msg of tracked.keys()) restore(msg);
         if (timer !== null) host.clearTimeout(timer);
-        pending.clear(); timer = null; root = null;
+        if (delayed !== null) host.clearTimeout(delayed);
+        pending.clear(); delayed = timer = null; root = null;
     }
     function attach() {
         const chat = doc.getElementById('chat');
@@ -139,7 +184,7 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
             pairs += entry.pairs; matches += entry.copies.size;
             for (const wrapper of entry.copies) if (wrapper.hasAttribute(COPY)) folded++;
         }
-        return { enabled:enabled(), pairs, matches, folded };
+        return { enabled:enabled(), pairs, matches, folded, frameLoads:{ ...stats, busiest:stats.busiest && { ...stats.busiest } } };
     }
     on(events.APP_READY, attach);
     on(events.CHAT_CHANGED, attach);

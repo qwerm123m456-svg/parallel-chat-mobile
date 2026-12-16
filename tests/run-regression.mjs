@@ -15,13 +15,14 @@ const required = new Map([
   ['stopped-replay-review-087.mjs',34],
   ['timestamp-readback-088.mjs',21],
   ['readback-integration-088.mjs',9],
-  ['stream-owner-089.mjs',57],
+  ['stream-owner-089.mjs',58],
   ['host-reader-810.mjs',24],
   ['interrupted-stream-811.mjs',30],
   ['late-replay-812.mjs',53],
   ['chat-lore-813.mjs',50],
   ['lore-manager-814.mjs',47],
   ['reloaded-readback-814.mjs',67],
+  ['stream-verdict-815.mjs',303],
 ]);
 const version = JSON.parse(read('manifest.json')).version;
 for (const path of ['index.js','runtime-low-memory.js','chat-lore.js','card-folding.js']) {

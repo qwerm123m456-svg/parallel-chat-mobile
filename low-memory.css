@@ -42,6 +42,12 @@
 #pt-panel .pt-session-row>.pt-icon-button{margin-right:5px;color:#aca0a4}
 #pt-panel .pt-actions{display:flex;gap:6px;flex-wrap:wrap;padding:0 12px 12px 73px}
 #pt-panel .pt-actions .pt-button{font-size:11px;min-height:36px;padding:7px 10px}
+#pt-panel .pt-actions.pt-review{padding:4px 12px 12px;gap:8px}
+#pt-panel .pt-review .pt-muted{flex-basis:100%;font-size:12px;line-height:1.55;white-space:normal;overflow-wrap:anywhere}
+#pt-panel .pt-actions.pt-review .pt-button{min-height:44px;font-size:12px}
+#pt-panel .pt-card:is([data-state="error"],[data-state="review"]) .pt-status{font-size:12px;white-space:normal;overflow-wrap:anywhere}
+#pt-panel .pt-card[data-state="review"] .pt-status{color:#846026}
+#pt-panel[data-night="true"] .pt-card[data-state="review"] .pt-status{color:#f2cf98}
 #pt-panel .pt-error{font-size:11px;color:#a45758;padding:0 12px 10px;margin:0;overflow-wrap:anywhere}
 #pt-panel .pt-footer{position:sticky;bottom:0;z-index:2;background:#fcfbf9;display:flex;align-items:center;justify-content:space-between;padding:10px 16px 12px;border-top:1px solid #eee9e7;color:#a19598;font-size:10px}
 #pt-panel .pt-footer .pt-button{background:transparent;color:#8c7c83;font-size:11px;padding:8px;min-height:44px}
@@ -75,6 +81,8 @@
 #pt-launcher[data-side="right"]::before{right:0}
 #pt-launcher[data-side][data-state="generating"]{background:#f4c84a!important;border-color:#ffe393!important;color:#624b0b!important}
 #pt-launcher[data-side][data-state="completed"]{background:#65c58b!important;border-color:#a5e3ba!important;color:#164e2e!important}
+#pt-launcher[data-side][data-state="attention"]{background:#dc8374!important;border-color:#f8beb2!important;color:#562120!important}
+#pt-launcher,#pt-completion-badge,#pt-completion-badge .pt-avatar-badge{transition:none!important;animation:none!important}
 #pt-launcher:focus-visible{outline:2px solid #9b6882;outline-offset:2px}
 #pt-completion-badge{position:fixed;inset:0 auto auto 0;margin:0;width:0;height:0;min-width:0;min-height:0;padding:0;border:0;background:transparent;overflow:visible;pointer-events:none;z-index:2147483004}
 #pt-completion-badge .pt-avatar-badge{position:fixed;box-sizing:border-box;width:16px;height:16px;padding:0;border:1.5px solid #fcf9f5;border-radius:50%;background:#c28880;color:white;font:600 9px/13px system-ui;text-align:center;pointer-events:none;box-shadow:0 1px 3px #37293218}

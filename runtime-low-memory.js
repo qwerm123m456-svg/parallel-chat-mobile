@@ -1,11 +1,11 @@
-/* 并行对话 0.8.14 — 低内存单页面后台生成（基于 0.6.8-r7）。
+/* 并行对话 0.8.15 — 低内存单页面后台生成（基于 0.6.8-r7）。
  *
  * 不再为每个会话启动第二个酒馆页面（iframe）。切换对话时，只把正在进行的
  * 生成请求留在后台继续接收；切回该对话后，由酒馆原生流程把保存下来的响应
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.8.14';
+const VERSION = '0.8.15';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
@@ -37,63 +37,66 @@ function pick(data, out) {
         || (Array.isArray(parts) ? parts.filter(p => p.thought).map(p => p.text || '').join('') : '');
 }
 // Pure, conservative structural checks; do not turn an incomplete response into success.
-function responseFailure(body) {
-    const inspect = data => {
-        if (!data || typeof data !== 'object') return null;
-        // A host error can arrive after many valid deltas, even with HTTP 200.
-        if (typeof data.id === 'string' && data.id.startsWith('tauritavern-error')) return '宿主返回 API 错误';
-        if (data.error || data.type === 'error' || data.type === 'response.failed' || data.status === 'failed') return '接口返回错误';
-        if (data.type === 'response.incomplete' || data.status === 'incomplete' || data.response?.status === 'incomplete') return '接口返回未完成状态';
-        if (data.promptFeedback?.blockReason || (Array.isArray(data.choices) && data.choices.some(c => c?.finish_reason === 'content_filter' || c?.delta?.refusal || c?.message?.refusal)) || (Array.isArray(data.candidates) && data.candidates.some(c => ['SAFETY','PROHIBITED_CONTENT','BLOCKLIST','SPII','RECITATION'].includes(c?.finishReason))) || /refusal/.test(String(data.type || ''))) return '接口返回拒绝或过滤状态';
-        return null;
-    };
-    const inspectLine = line => { try { return inspect(JSON.parse(line)); } catch { return null; } };
-    const whole = inspectLine(body);
-    if (whole) return whole;
-    for (const line of body.split(/\r?\n/)) {
-        const text = line.trim();
-        const value = text.startsWith('data:') ? text.slice(5).trim() : text;
-        if (value.startsWith('{')) { const error = inspectLine(value); if (error) return error; }
-    }
-    return null;
-}
-// Only recognize an already existing final message using exact content and strong ownership evidence.
-function knownStreamIncomplete(body) {
-    let recognized = false, terminal = false;
-    for (const line of String(body || '').split(/\r?\n/)) {
-        const raw = line.trim();
-        const value = raw.startsWith('data:') ? raw.slice(5).trim() : raw;
-        if (value === '[DONE]') { terminal = true; continue; }
-        if (!value.startsWith('{')) continue;
-        let data; try { data = JSON.parse(value); } catch { continue; }
-        if (Array.isArray(data.choices)) { recognized = true; if (data.choices.some(c => c?.finish_reason != null)) terminal = true; }
-        if (Array.isArray(data.candidates)) { recognized = true; if (data.candidates.some(c => c?.finishReason)) terminal = true; }
-        if (/^response\./.test(data.type || '')) { recognized = true; if (['response.completed','response.incomplete','response.failed'].includes(data.type)) terminal = true; }
-        if (['message_start','content_block_start','content_block_delta','content_block_stop','message_delta','message_stop'].includes(data.type)) { recognized = true; if (data.type === 'message_stop') terminal = true; }
-    }
-    return recognized && !terminal;
-}
-// Bounded observational metadata only. Never execute tool calls or change transport/replay decisions.
+// Read each frame once. Only export counters and fixed categories, never arbitrary provider strings.
 function inspectCompletionEvidence(body) {
     const out = { format:'unknown', frames:0, invalidFrames:0, finishReasons:[], toolFrames:0, doneMarker:false, toolOnlyTerminal:false, limited:false };
     if (typeof body !== 'string' || !body.trim()) return out;
     if (body.length > 4000000) { out.limited = true; return out; }
     const known = new Set(['stop','length','tool_calls','function_call','content_filter','end_turn','max_tokens','tool_use','stop_sequence','completed','failed','incomplete','cancelled']);
     const reasons = new Set();
-    let hasText = false, hasRefusal = false, hasError = false;
+    let hasText = false, hasRefusal = false, hasError = false, hostError = false, incomplete = false;
+    let knownStream = false, terminal = false, chatDelta = false, primaryFinished = false;
+    // Observe only the host's single declared output envelope. Never run the tool,
+    // put its arguments in diagnostics or use its string to render/replay a reply.
+    let envelope = true, named = false, toolIndex = null, argumentsText = '';
+    const observeEnvelope = choice => {
+        if (!envelope) return;
+        const value = choice.delta ?? choice.message;
+        const calls = value?.tool_calls;
+        if (value?.function_call) envelope = false;
+        if (!Array.isArray(calls) || !calls.length) return;
+        const call = calls[0], fn = call?.function, index = call?.index ?? 0;
+        // A single output call can use index 1. A second, different index is ambiguous.
+        if (calls.length !== 1 || (choice.index ?? 0) !== 0 || !Number.isSafeInteger(index) || index < 0 || !fn
+            || (toolIndex !== null && toolIndex !== index)
+            || (fn.name && (named || fn.name !== 'submit_story_output')) || (fn.arguments != null && typeof fn.arguments !== 'string')) {
+            envelope = false; argumentsText = ''; return;
+        }
+        toolIndex = index;
+        if (fn.name) named = true;
+        if (named && fn.arguments) argumentsText += fn.arguments;
+    };
     const reason = value => { if (typeof value === 'string' && value) reasons.add(known.has(value) ? value : 'other'); };
     const inspect = data => {
         if (!data || typeof data !== 'object' || Array.isArray(data)) return;
         out.frames++;
-        if (data.error || data.type === 'error' || data.type === 'response.failed' || data.status === 'failed' || data.type === 'response.incomplete' || data.status === 'incomplete' || (typeof data.id === 'string' && data.id.startsWith('tauritavern-error'))) hasError = true;
-        if (data.promptFeedback?.blockReason || /refusal/.test(String(data.type || ''))) hasRefusal = true;
+        if (typeof data.id === 'string' && data.id.startsWith('tauritavern-error')) hostError = true;
+        if (data.error || data.type === 'error' || data.type === 'response.failed' || data.status === 'failed' || data.response?.status === 'failed') hasError = true;
+        if (['response.incomplete','response.cancelled'].includes(data.type) || [data.status,data.response?.status].some(s => s === 'incomplete' || s === 'cancelled')) incomplete = true;
+        if (data.promptFeedback?.blockReason || /refusal/.test(String(data.type || '')) || (data.response?.incomplete_details ?? data.incomplete_details)?.reason === 'content_filter' || data.error?.code === 'content_filter') hasRefusal = true;
+        if (Array.isArray(data.choices) || Array.isArray(data.candidates) || /^response\./.test(data.type || '')
+            || ['message_start','content_block_start','content_block_delta','content_block_stop','message_delta','message_stop'].includes(data.type)) knownStream = true;
+        if (data.type === 'response.completed' || data.type === 'message_stop') terminal = true;
+        for (const candidate of Array.isArray(data.candidates) ? data.candidates : []) {
+            if (candidate?.finishReason) terminal = true;
+            if (['SAFETY','PROHIBITED_CONTENT','BLOCKLIST','SPII','RECITATION'].includes(candidate?.finishReason)) hasRefusal = true;
+        }
         let tools = false;
         for (const choice of Array.isArray(data.choices) ? data.choices : []) {
             if (!choice || typeof choice !== 'object') continue;
             reason(choice.finish_reason);
+            if (choice.delta && typeof choice.delta === 'object') chatDelta = true;
+            if (typeof choice.finish_reason === 'string' && choice.finish_reason.trim()) {
+                terminal = true;
+                if ((choice.index ?? 0) === 0) primaryFinished = true;
+                if (['incomplete','cancelled','failed','error'].includes(choice.finish_reason)) incomplete = true;
+            }
             if (choice.finish_reason === 'content_filter' || choice.delta?.refusal || choice.message?.refusal) hasRefusal = true;
             if (asText(choice.delta?.content ?? choice.message?.content ?? choice.text).trim()) hasText = true;
-            if (choice.delta?.tool_calls?.length || choice.message?.tool_calls?.length || choice.delta?.function_call || choice.message?.function_call) tools = true;
+            if (choice.delta?.tool_calls?.length || choice.message?.tool_calls?.length || choice.delta?.function_call || choice.message?.function_call) {
+                tools = true;
+                observeEnvelope(choice);
+            }
         }
         if (tools) out.toolFrames++;
     };
@@ -116,9 +119,28 @@ function inspectCompletionEvidence(body) {
         out.format = sawSse && sawJson ? 'mixed' : sawSse ? 'sse' : sawJson ? 'ndjson' : 'unknown';
     }
     out.finishReasons = [...reasons].sort();
+    if (hasRefusal) out.failure = 'filtered';
+    else if (incomplete) out.failure = 'incomplete';
+    else if (hostError) out.failure = 'host';
+    else if (hasError) out.failure = 'provider';
+    // A reader can append [DONE] even though the upstream response never finished.
+    // Only require a choice finish reason for Chat Completions deltas.
+    if (knownStream && out.invalidFrames) out.streamIssue = 'damaged';
+    else if (chatDelta && !primaryFinished && (out.doneMarker || terminal)) out.streamIssue = 'missing_reason';
+    else if (knownStream && !terminal && !out.doneMarker) out.streamIssue = 'missing_terminal';
     out.toolOnlyTerminal = out.frames > 0 && out.invalidFrames === 0 && out.toolFrames > 0
         && reasons.size > 0 && [...reasons].every(v => v === 'tool_calls' || v === 'function_call')
-        && !hasText && !hasRefusal && !hasError;
+        && !hasText && !out.failure && !out.streamIssue;
+    if (out.toolOnlyTerminal && envelope && named && reasons.size === 1 && reasons.has('tool_calls')) {
+        try {
+            const value = JSON.parse(argumentsText)?.response;
+            if (typeof value === 'string' && value.trim() && !nativeMessageError(value)) {
+                let length = 0;
+                for (const _ of value) length++;
+                out.structuredChars = length;
+            }
+        } catch { /* incomplete or unsupported tool payload */ }
+    }
     return out;
 }
 
@@ -138,7 +160,10 @@ function stableSwipeState(message, required = false) {
 function nativeMessageError(text) {
     // A reader may normalize away the frame id. Keep the status generic:
     // the native message can contain the provider address and other private details.
-    if (typeof text !== 'string' || !/^\s*\[API\s*错误\]/.test(text)) return null;
+    if (typeof text !== 'string') return null;
+    // Normalized host errors may follow ordinary deltas, even without a separating newline.
+    if (/\[API\s*错误\]\s*OpenAI Responses response incomplete:\s*content_filter\s*$/i.test(text.slice(-256))) return '接口返回拒绝或过滤状态';
+    if (!/^\s*\[API\s*错误\]/.test(text)) return null;
     if (connectionReset(text)) return '连接被对端重置';
     return /^\s*\[API\s*错误\]\s*响应读取中断/.test(text) ? '响应读取中断' : '宿主返回 API 错误';
 }
@@ -184,11 +209,13 @@ function replayReviewAt(job) {
 function taskPhase(job) {
     if (job.detaching || job.pendingDetach) return 'detaching';
     if (job.commitUncertain) return 'commit_uncertain';
-    if (job.contextPending) return 'context_pending';
+    if (job.contextPending && !job.errorText && !job.failure && !job.truncated) return 'context_pending';
     if (job.status === 'running') return job.attached ? 'foreground_running' : 'background_running';
     if (job.readbackPending) return 'readback_pending';
     if (job.saveFailed || job.awaitingNativeSave) return 'save_pending';
-    if (job.failure || job.truncated || job.status === 'stopped') return 'failed';
+    if (job.errorText === '结构化回复待核对') return 'structured_pending';
+    if (['缺少结束原因','流式数据损坏','响应超过核验上限'].includes(job.errorText)) return 'stream_unconfirmed';
+    if (job.failure || job.errorText || job.truncated || job.status === 'stopped' || job.head?.status >= 400) return 'failed';
     if (job.bgWritten) return 'postprocess_pending';
     if (job.replayStoppedAt) return 'stopped_replay_review';
     if (job.replayReleasedAt) return 'replay_readback_pending';
@@ -197,7 +224,7 @@ function taskPhase(job) {
 }
 // Presentation only: do not use this classification to retry, replay, or override provider errors.
 function isUnconfirmedResponse(error) {
-    return ['未收到正文','接口没有返回内容','响应解析失败，无法确认完整回复'].includes(error);
+    return ['未收到正文','接口没有返回内容','响应解析失败，无法确认完整回复','结构化回复待核对'].includes(error);
 }
 // Only read an existing, finalized receipt. Never replay or write a response on this path.
 function recoveryReceiptIndex(job, chat, error) {
@@ -219,9 +246,12 @@ function taskDisplayOutcome(job, error) {
     if (job.status === 'stopped') return { state: 'idle', code: 'stopped', label: '已主动停止 · 可查看任务记录' };
     if (error) {
         const reason = String(error).slice(0, 160);
+        if (reason === '结构化回复待核对') return { state:'review', code:'structured_pending', label:'已收到结构化回复 · 聊天保存待核对' };
+        if (reason === '缺少结束原因' || reason === '流式数据损坏' || reason === '响应超过核验上限') return { state:'review', code:'stream_unconfirmed', label:reason + ' · 回复完整性未确认' };
+        if (reason === '接口返回拒绝或过滤状态') return { state:'error', code:'request_error', label:'接口拒绝或过滤了回复 · 未自动重试' };
         if (reason === '响应读取中断') return {state:'error', code:'response_interrupted', label:'响应读取中断 · 未收到完整回复'};
         if (reason === '连接被对端重置') return {state:'error', code:'connection_reset', label:'连接被对端重置 · 未收到完整回复'};
-        if (job.protocolEvidence?.toolOnlyTerminal && ['未收到正文','接口没有返回内容'].includes(reason)) return { state: 'error', code: 'tool_call_no_text', label: '接口以工具调用结束 · 未返回正文（未执行工具）' };
+        if (job.protocolEvidence?.toolOnlyTerminal && ['未收到正文','接口没有返回内容'].includes(reason)) return { state: 'error', code: 'tool_call_no_text', label: '接口以工具调用结束 · 常规正文为空（未执行工具）' };
         const uncertain = isUnconfirmedResponse(reason);
         const label = uncertain ? '响应待确认：' + reason : '请求异常：' + reason;
         return { state: 'error', code: uncertain ? 'response_unconfirmed' : 'request_error', label: label + (job.bgWritten || job.nativeSaveConfirmed ? ' · 聊天已有保存记录' : '') };
@@ -243,7 +273,9 @@ const DIAGNOSTIC_ARCHIVE_LIMIT = 200;
 function archiveDiagnosticRecord(job, error, now) {
     const http = Number.isInteger(job.head?.status) ? job.head.status : null;
     const code = taskDisplayOutcome(job, error)?.code || 'unknown';
-    const reason = isUnconfirmedResponse(error) ? 'response_unconfirmed'
+    const reason = code === 'structured_pending' ? 'structured_pending'
+        : isUnconfirmedResponse(error) ? 'response_unconfirmed'
+        : code === 'stream_unconfirmed' ? job.protocolEvidence?.streamIssue || 'inspection_limit'
         : job.status === 'stopped' ? 'stopped'
         : job.truncated || error === '响应读取中断' || error === '连接被对端重置' ? 'transport_incomplete'
         : http >= 400 ? 'http_error'
@@ -784,7 +816,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         if (!job || job.status === 'running') return null;
         if (job.status === 'stopped') return '生成已停止';
         if (job.failure) return connectionReset(job.failure.message || job.failure)
-            ? '连接被对端重置' : String(job.failure.message || job.failure).slice(0, 160) || '请求失败';
+            ? '连接被对端重置' : '请求失败，未确认完整回复';
         if (job.truncated) return '连接中断：响应未完整接收';
         // A restored receipt may contain only a durable-chat pointer, not the original bytes.
         if (job.bgWritten && !job.bytes) return null;
@@ -793,17 +825,17 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         let text = null;
         try {
             const body = bodyText(job);
-            job.protocolEvidence = inspectCompletionEvidence(body);
-            text = responseFailure(body);
-            if (!text && job.sig?.stream && knownStreamIncomplete(body)) text = '已知流式协议未收到结束信号';
-            if (/^\s*\{/.test(body)) {
-                let data; try { data = JSON.parse(body); } catch { /* host may store multiple JSON lines */ }
-                if (data?.error) text = String(data.error?.message || data.message || data.response || (typeof data.error === 'string' ? data.error : '') || '接口返回了错误').slice(0, 160);
-            }
-            if (!text || text === '宿主返回 API 错误' || text === '已知流式协议未收到结束信号') {
+            const evidence = job.protocolEvidence = inspectCompletionEvidence(body);
+            if (evidence.limited) text = '响应超过核验上限';
+            else if (evidence.failure === 'filtered') text = '接口返回拒绝或过滤状态';
+            else if (evidence.failure === 'incomplete') text = '接口返回未完成状态';
+            else if (evidence.failure === 'provider') text = '接口返回错误';
+            else {
                 const got = parsed(job);
-                text = nativeMessageError(got.text) || text;
-                if (!text && !got.text) text = got.reasoning ? '未收到正文' : '接口没有返回内容';
+                text = nativeMessageError(got.text) || (evidence.failure === 'host' ? '宿主返回 API 错误' : null);
+                if (!text && (job.sig?.stream || job.sig?.hostStream || evidence.format === 'sse') && evidence.streamIssue) text = evidence.streamIssue === 'missing_reason' ? '缺少结束原因'
+                    : evidence.streamIssue === 'damaged' ? '流式数据损坏' : '已知流式协议未收到结束信号';
+                if (!text && !got.text.trim()) text = evidence.structuredChars ? '结构化回复待核对' : got.reasoning ? '未收到正文' : '接口没有返回内容';
             }
         } catch { text = '响应解析失败，无法确认完整回复'; }
         job.errorChecked = job.bytes; job.errorText = text;
@@ -862,7 +894,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             }
         } catch { /* 损坏的记录直接忽略 */ }
     }
-    function drop(job, { abort = false } = {}) {
+    function drop(job, { abort = false, storageUpdated = false } = {}) {
         job.retireConsumer?.();
         if (abort && job.status === 'running') { job.status = 'stopped'; try { job.ac.abort(); } catch { /* already finished */ } }
         jobs.delete(job.id);
@@ -870,10 +902,11 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         if (session?.job === job) { session.job = null; session.unread = false; }
         if (replayArm?.job === job) releaseReplay();
         // 删除必须立刻落盘：旧记录多留一刻，刷新后就可能把已处理的回复再写一遍。
-        flushPersist(); queueRender();
+        if (!storageUpdated) flushPersist();
+        queueRender();
     }
     // 前台已接回、已收完且确认保存过的任务才算处理完；保存失败或等待保存的必须留着。
-    const handled = job => !job.commitUncertain && !job.readbackPending && !replayReviewAt(job) && job.attached && !job.detaching && !job.pendingDetach && job.status !== 'running' && !!job.nativeEnded && !!job.nativeSaveConfirmed && !nativeSaveChains.has(job.key) && !nativeSaveFailures.has(job.key) && !job.saveFailed && !job.awaitingNativeSave;
+    const handled = job => !job.commitUncertain && !job.readbackPending && !replayReviewAt(job) && job.attached && !job.detaching && !job.pendingDetach && job.status !== 'running' && !!job.nativeEnded && !!job.nativeSaveConfirmed && !nativeSaveChains.has(job.key) && !nativeSaveFailures.has(job.key) && !job.saveFailed && !job.awaitingNativeSave && !jobError(job);
     function settle() {
         if (isGenerating() || nativeStream() || nativeSaving?.() === true || reattachBusy || switching) return;
         for (const job of [...jobs.values()]) if (handled(job)) drop(job);
@@ -1008,7 +1041,11 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 const front = job.front; job.front = null;
                 try { front?.error(abortError()); } catch { /* already closed */ }
                 if (replayStop) keepStoppedReplay(job);
-                else if (userStop) { later(() => { if (jobs.get(job.id) === job && !job.retireConsumer && job.status !== 'running' && !job.keepPartial) drop(job); }, 0); }
+                else if (userStop) { later(() => {
+                    if (jobs.get(job.id) !== job || job.retireConsumer || job.status === 'running' || job.keepPartial) return;
+                    if (job.status === 'done' && job.bytes && jobError(job)) { persist(); queueRender(); return; }
+                    drop(job);
+                }, 0); }
             };
             job.retireConsumer = retire;
             // Release only this UI reader. The caller's stop button still has
@@ -1083,6 +1120,11 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     function replay(job, sig, signal) {
         if (current().key !== job.key) throw new Error('回复所属聊天已改变，已阻止回放');
         releaseReplay();
+        // The stream may have ended while the native host was preparing its reader.
+        if (!stillOwnsTask(sessions, job.key, job) || jobError(job)) {
+            queueRender();
+            throw new host.DOMException('回复状态已改变，已停止接回', 'AbortError');
+        }
         job.attached = true; job.replaySig = sig; job.nativeEnded = false; job.nativeSaveConfirmed = false; job.nativeSaveObserved = false; if (gen) gen.jobId = job.id;
         const session = sessions.get(job.key); if (session) session.unread = false;
         queueRender();
@@ -1388,7 +1430,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         finished.ended = true;
         later(() => {
             if (disposed || finished !== gen || finished.replay || Date.now() - lastStoppedAt < 1500 || isGenerating()) return;
-            if (finished.info.key && finished.info.key === curKey) { fgFinishedKey = curKey; queueRender(); }
+            if (finished.info.key && finished.info.key === curKey && !jobError(owner)) { fgFinishedKey = curKey; queueRender(); }
         }, 300);
     });
     on(events.GENERATION_STOPPED, () => { if (armed?.generation === gen) clearArm(); building = null; lastStoppedAt = Date.now(); fgFinishedKey = null; log('gen:stopped', {s:sid(current().key), task:gen?.jobId || null, detaching:!!sessions.get(current().key)?.job?.detaching, switching}); generationOver(); runDeferredSwitch(); });
@@ -1539,7 +1581,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             const pending = [...sessions.values()].filter(session => session.job && !session.job.bgWritten);
             if (pending.length || foregroundJob()) {
                 panelOpen = true; pickerOpen = false; render();
-                notify(`还有 ${pending.length || 1} 个会话的回复在生成或还没写回。请等它们完成并切回查看，或在面板里丢弃后再退出。`);
+                notify(`还有 ${pending.length || 1} 个会话在生成或待处理，请先切回对应聊天，在会话操作中核对。`);
                 return false;
             }
             if (drafts.size) { notify('其他会话还有未发送草稿，请先切回处理后再退出并行。'); return false; }
@@ -1560,9 +1602,16 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         if (!info.key) return;
         const session = sessions.get(info.key), job = session?.job;
         if (!job) {
-            // 任务已不存在（刷新、丢弃）：清掉旧标记即可，文本保持原样。
+            // Do not clean up a placeholder after an explicit diagnostic-only release.
+            // Delayed callbacks and later visibility events must leave that message intact.
             const chat = ctx().chat, last = chat[chat.length - 1];
-            if (last?.extra?.pt_job && !jobs.has(last.extra.pt_job)) delete last.extra.pt_job;
+            const pending = last?.extra?.pt_job;
+            if (pending && !jobs.has(pending)) {
+                try {
+                    const history = JSON.parse(host.localStorage.getItem(DIAGNOSTIC_ARCHIVE) || '[]');
+                    if (Array.isArray(history) && !history.some(row => row?.id === pending)) delete last.extra.pt_job;
+                } catch { /* Do not touch ambiguous records. */ }
+            }
             const orphan = orphanIndex();
             if (orphan < 0) { showPending(); return; }
             if (!chat.length || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true || bgActive || doc.getElementById('curEditTextarea')?.offsetParent) { scheduleReattach(250); return; }
@@ -1611,7 +1660,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             // failed profile restore cannot silently fall back to another chat.
             let ready = true;
             if (!quick) { try { await profile?.activate?.(); } catch { ready = false; } }
-            if (disposed || current().key !== job.key || isGenerating() || session.job !== job || job.attached) return;
+            if (disposed || current().key !== job.key || isGenerating() || session.job !== job || job.attached || jobError(job)) return;
             if (!ready || !sameDeliveryContext(job, host.fetch, profile, host.__twintailPlugin__)) {
                 if (!job.contextPending) {
                     const sent = deliveryContexts.get(job);
@@ -1653,12 +1702,6 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 } else mode = 'regenerate';
             } else if (!marked && chat.length === job.baseLength + 1 && isOldReply(job, last)) {
                 // 文件里还是被重新生成的那条旧回复（切走时还没有新内容，酒馆也没存盘）。
-                const failed = jobError(job);
-                if (failed) {
-                    log('reattach:regen-failed-keep-old', { s: sid(job.key) });
-                    notify(`${cardLabel(job.key, job.name)}的重新生成失败了（${failed}），原来的回复保留着。`);
-                    drop(job); render(); return;
-                }
                 if (typeof c.deleteLastMessage === 'function') {
                     await c.deleteLastMessage();
                     if (disposed || current().key !== job.key || session.job !== job) return;
@@ -1674,7 +1717,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             }
             session.unread = false;
             if (quick && (mode === 'regenerate' || mode === 'normal') && await fastWrite(job)) { render(); return; }
-            if (disposed || current().key !== job.key || session.job !== job || job.mismatch || job.saveFailed) return;
+            if (disposed || current().key !== job.key || session.job !== job || job.mismatch || job.saveFailed || jobError(job)) return;
             const arm = replayArm = { job, draft: '', watch: null };
             const armedAt = Date.now();
             // 盯住这次原生生成：请求发出即成功；酒馆中途放弃或卡死则收拾现场，不让切换一直被挡住。
@@ -2149,6 +2192,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     }
     function closeSession(session) {
         if (session.job) {
+            if (jobError(session.job) || session.job.readbackPending || session.job.commitUncertain || session.job.saveFailed || session.job.awaitingNativeSave) { notify('请切回这份聊天处理待确认的任务。'); return; }
             if (session.job.attached && isGenerating()) { notify('这个对话正在前台生成，请先停止或等待完成。'); return; }
             drop(session.job, { abort: true });
         }
@@ -2349,12 +2393,41 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             if (!disposed && current().key === key && stillOwnsTask(sessions, key, job)) notify('核对未完成，任务仍保留：' + shortError(error));
         });
     }
-    // Failed/stale detached tasks may be acknowledged without modifying native chat or replaying a response.
-    // Save an independent backup first. No eviction, no auto-send, no automatic retry.
-    function archiveDetached(job) {
-        if (!job || job.commitUncertain || job.readbackPending || job.status === 'running' || job.attached || job.detaching || job.pendingDetach || job.bgWritten || job.bgQueued || bgActive || job.saveFailed || job.awaitingNativeSave || nativeSaveFailures.has(job.key) || nativeSaveChains.has(job.key) || current().key !== job.key || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true || !ctx().chat.length || doc.getElementById('curEditTextarea')?.offsetParent || markedIndex(job, 'pt_bg') >= 0 || markedIndex(job) >= 0) return false;
+    // Failed/stale detached tasks may be acknowledged without changing native chat.
+    // Remove only the acknowledged record. Preserve unrelated backups even when the store is full.
+    function removeArchivedTask(job) {
+        const old = JSON.parse(host.localStorage.getItem(STORE) || '[]');
+        if (!Array.isArray(old)) throw new Error('恢复记录格式异常');
+        const rest = old.filter(entry => entry?.id !== job.id || entry.key !== job.key);
+        if (rest.length === old.length) return;
+        const next = rest.length ? JSON.stringify(rest) : null;
+        if (next === null) host.localStorage.removeItem(STORE);
+        else host.localStorage.setItem(STORE, next);
+        if (host.localStorage.getItem(STORE) !== next) throw new Error('更新待处理记录失败');
+    }
+    function archiveDetached(job, confirmedFailure = false) {
+        const refuse = reason => { if (confirmedFailure || !canAutoArchiveFailure(job, jobError(job))) notify(reason); return false; };
+        if (!job || disposed || jobs.get(job.id) !== job || !stillOwnsTask(sessions,job.key,job) || current().key !== job.key)
+            return refuse('会话或任务已变化，请重新打开对应会话。');
+        if (job.commitUncertain || job.readbackPending || job.bgWritten || job.saveFailed || job.awaitingNativeSave
+            || nativeSaveFailures.has(job.key) || nativeSaveChains.has(job.key) || manualSaveRetries.has(job.key) || markedIndex(job, 'pt_bg') >= 0)
+            return refuse('聊天保存或后处理仍待确认，已保留任务。');
+        if (job.status === 'running' || job.attached || job.detaching || job.pendingDetach || job.bgQueued || bgActive || switching
+            || reattachBusy || job.settlePending || replayArm || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true
+            || !ctx().chat.length || doc.getElementById('curEditTextarea')?.offsetParent)
+            return refuse('酒馆仍在处理聊天或编辑消息，请稍后再点。');
         try {
             const error = jobError(job);
+            if (confirmedFailure && !error) return refuse('任务状态已改变，请重新查看。');
+            if (error && !confirmedFailure && !canAutoArchiveFailure(job, error)) return false;
+            // A detached placeholder can retain pt_job. Never edit the placeholder or any swipe.
+            const index = markedIndex(job);
+            if (index >= 0) {
+                const chat = ctx().chat, m = chat[index];
+                if (!confirmedFailure || index !== chat.length - 1 || m.is_user || m.is_system || m.extra.pt_bg || m.extra.pt_commit_uncertain
+                    || m.extra.pt_finalized || m.extra.pt_ended || chat.some((msg,i) => i !== index && msg?.extra?.pt_job === job.id))
+                    return refuse('聊天中还有待核对的消息标记，已保留任务。');
+            }
             const key = error ? DIAGNOSTIC_ARCHIVE : ARCHIVE;
             const old = JSON.parse(host.localStorage.getItem(key) || '[]');
             if (!Array.isArray(old)) throw new Error('备份格式异常');
@@ -2364,8 +2437,14 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             if (next.length > STORE_LIMIT) throw new Error('备份空间已满');
             host.localStorage.setItem(key, next);
             if (host.localStorage.getItem(key) !== next) throw new Error('备份校验失败');
-            drop(job); log('reply:archived', { s: sid(job.key), failed: !!error, metadataOnly:!!error }); return true;
-        } catch (error) { logError('reply-archive', error); notify('无法安全保留旧任务，未释放：' + shortError(error)); return false; }
+            removeArchivedTask(job);
+            if (confirmedFailure) { cancelLater(reattachTimer); reattachTimer = null; }
+            drop(job, { storageUpdated:true });
+            log('reply:archived', { s: sid(job.key), failed: !!error, metadataOnly:!!error }); return true;
+        } catch {
+            log('reply:archive-failed', { s:sid(job.key) });
+            notify('无法更新本机记录，任务未释放。请检查可用空间。'); return false;
+        }
     }
     async function writeDirect(job) {
         let writtenIndex = -1;
@@ -2451,7 +2530,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             hostContract: { abiVersion: Number.isInteger(host.__TAURITAVERN__?.abiVersion) ? host.__TAURITAVERN__.abiVersion : null, publicLogIndex: typeof host.__TAURITAVERN__?.api?.dev?.llmApiLogs?.index === 'function' },
             mainApi: (() => { try { return ctx().mainApi; } catch { return null; } })(),
             group: !!current().group, current: sid(curKey),
-            lore: lore?.report(), cards: cards?.report(),
+            lore: lore?.report(), cards: cards?.report(), floating: { ...floatingStats },
             state: { ...genState(), switching, switchingForMs: switching ? Date.now() - switchingSince : 0, reattachBusy, replayArmed: !!replayArm, fetchArmed: !!armed, parallelOn: isOn(), fetchHooked: host.fetch === parallelFetch, hasPromptEvent: !!events.GENERATE_AFTER_DATA, launcherSide, panelOpen, drafts: drafts.size },
             replyStorage: { ...storageStatus, manualSaveRetries: manualSaveRetries.size },
             backgroundWrite: { safeNativeCommit: settings.safeNativeCommit !== false, enabled: bgEnabled(), progress: settings.backgroundProgress === true, blocked: bgBlocked, active: bgActive, fast: settings.safeNativeCommit === false && settings.fastWriteBack !== false },
@@ -2538,6 +2617,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
 
     // ----- 界面 -----
     let launcherVisible = settings.showLauncher !== false;
+    const floatingStats = { dockUpdates:0, layouts:0, badgeMeasurements:0 };
     let panelOpen = false, pickerOpen = false, menuOpen = false, controlsKey = null;
     let launcherSide = null, launcherSignature = '', badgeSignature = '', titleSignature = '';
     let launcherRatio = 0.5;
@@ -2676,22 +2756,26 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const faces = [...launcher.querySelectorAll('[data-pt-session]')];
         for (const badge of completionBadge.children) {
             const face = faces.find(node => node.dataset.ptSession === badge.dataset.ptSession);
-            badge.hidden = !face;
+            if (badge.hidden !== !face) badge.hidden = !face;
             if (!face) continue;
             // 放在自己头像的正上方居中：头像互相叠 4px，放右上角会像是下一个头像的角标。
+            floatingStats.badgeMeasurements++;
             const r = face.getBoundingClientRect(), vw = host.innerWidth || doc.documentElement.clientWidth || 360;
-            badge.style.setProperty('left', `${Math.max(2, Math.min(vw - 18, r.left + r.width / 2 - 8))}px`, 'important');
-            badge.style.setProperty('top', `${Math.max(2, r.top - 10)}px`, 'important');
+            setStyle(badge, 'left', `${Math.max(2, Math.min(vw - 18, r.left + r.width / 2 - 8))}px`);
+            setStyle(badge, 'top', `${Math.max(2, r.top - 10)}px`);
         }
+    }
+    function setStyle(node, key, value) {
+        if (node.style.getPropertyValue(key) !== value || node.style.getPropertyPriority(key) !== 'important') node.style.setProperty(key, value, 'important');
     }
     function show(node, visible) {
         if ((node === launcher || node === completionBadge) && !launcherVisible) visible = false;
-        node.hidden = !visible;
+        if (node.hidden !== !visible) node.hidden = !visible;
         if (visible) {
-            node.style.setProperty('visibility', 'visible', 'important');
-            node.style.setProperty('opacity', '1', 'important');
-            node.style.setProperty('position', 'fixed', 'important');
-            if (node !== toast) node.style.setProperty('transform', 'none', 'important');
+            setStyle(node, 'visibility', 'visible');
+            setStyle(node, 'opacity', '1');
+            setStyle(node, 'position', 'fixed');
+            if (node !== toast) setStyle(node, 'transform', 'none');
         }
     }
     function saveLauncherDock() {
@@ -2768,11 +2852,12 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     draggable(panel, target => !!target.closest?.('.pt-heading, .pt-w-caption'));
     function keepFloatingVisible() {
         if (disposed) return;
+        floatingStats.layouts++;
         const b = floatingBounds();
         const width = Math.max(1, b.right - b.left), height = Math.max(1, b.bottom - b.top);
         const compact = width < 600 || height < 500;
         const panelReserve = compact ? (launcher.offsetHeight || 56) + 18 : 146;
-        const set = (e, k, v) => { if (e.style.getPropertyValue(k) !== v) e.style.setProperty(k, v, 'important'); };
+        const set = setStyle;
         set(panel, '--pt-books-space', Math.max(1, height - panelReserve - 3) + 'px');
         for (const node of [launcher, panel]) {
             set(node, 'max-width', `${width}px`);
@@ -2833,15 +2918,17 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     }
 
     // 两步确认：第一次点击变成确认文字，4 秒内再点才执行。不依赖 window.confirm。
-    let confirmId = null, confirmTimer = null;
+    let confirmId = null, confirmTimer = null, confirmSession = null;
     function confirmButton(label, sureLabel, id, action) {
         const sure = confirmId === id;
         const node = button(sure ? sureLabel : label, () => {
+            if (!node.isConnected || !panelOpen || pickerOpen || disposed) return;
             cancelLater(confirmTimer);
-            if (confirmId === id) { confirmId = null; action(); render(); return; }
+            if (sure && confirmId === id && confirmSession === controlsKey) { confirmId = null; action(); render(); return; }
+            confirmSession = controlsKey;
             confirmId = id; confirmTimer = later(() => { confirmId = null; queueRender(); }, 4000);
             render();
-        }, label);
+        }, sure ? sureLabel : label);
         if (sure) node.classList.add('pt-danger');
         return node;
     }
@@ -2869,6 +2956,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     }
     function preview(session) {
         try {
+            if (jobError(session.job)) return '任务已保留，点“…”查看处理方式';
             if (session.job && (!session.job.attached || session.job.pendingDetach)) {
                 const { text, reasoning } = parsed(session.job);
                 if (text || reasoning) return (text || reasoning).slice(-200);
@@ -2886,14 +2974,18 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const running = states.filter(s => s.busy).length;
         const completed = all.filter(s => s.unread);
         const finished = completed.length > 0 || (!!fgFinishedKey && fgFinishedKey === curKey);
-        launcher.dataset.state = running ? 'generating' : finished ? 'completed' : 'idle';
-        const sig = JSON.stringify([isOn(), running, completed.length, all.map(s => [s.key, s.name, !!s.unread])]);
-        if (sig !== launcherSignature) {
-            launcherSignature = sig;
+        const issues = states.filter(s => s.state === 'error' || s.state === 'review').length;
+        const titleSig = `${alertOn() && isOn() ? completed.length : 0}|${doc.title}`;
+        if (titleSig !== titleSignature) { updateTitle(completed.length); titleSignature = `${alertOn() && isOn() ? completed.length : 0}|${doc.title}`; }
+        const sig = JSON.stringify([isOn(), launcherSide, launcherVisible, running, issues, finished, all.map(s => [s.key, s.name, s.avatar, !!s.unread])]);
+        if (sig === launcherSignature) return false;
+        floatingStats.dockUpdates++;
+        launcher.dataset.state = running ? 'generating' : issues ? 'attention' : finished ? 'completed' : 'idle';
+        {
             const dock = element('span', 'pt-dock'), faces = element('span', 'pt-dock-faces');
             for (const s of all) { const face = stablePortrait('dock:' + s.key, s); face.dataset.ptSession = s.key; face.dataset.unread = String(!!s.unread); faces.append(face); }
             if (!all.length) faces.append(portrait({ name: '并' }));
-            const label = element('span', 'pt-dock-label', completed.length ? `${completed.length} 个待查看` : '并行会话');
+            const label = element('span', 'pt-dock-label', issues ? `${issues} 个需处理` : completed.length ? `${completed.length} 个待查看` : '并行会话');
             label.append(element('span', 'pt-dock-note', !isOn() ? '点击开启' : running ? `${running} 个正在回复` : '点开查看会话'));
             dock.append(faces, label);
             launcher.replaceChildren(dock);
@@ -2905,14 +2997,14 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             badgeSignature = nextBadge;
             completionBadge.replaceChildren(...completed.map(s => { const badge = element('span', 'pt-avatar-badge', String(order.indexOf(s.key) + 1)); badge.dataset.ptSession = s.key; return badge; }));
         }
-        show(completionBadge, completed.length > 0 && !launcherSide); positionCompletionBadge();
-        const titleSig = `${alertOn() && isOn() ? completed.length : 0}|${doc.title}`;
-        if (titleSig !== titleSignature) { updateTitle(completed.length); titleSignature = `${alertOn() && isOn() ? completed.length : 0}|${doc.title}`; }
-        const label = launcherSide ? `并行对话：${running ? `${running} 个会话正在生成` : finished ? '生成已完成' : '暂无生成'}；点击或向内滑动展开`
-            : completed.length ? `并行对话：${completed.map(s => s.name).join('、')} 已生成完成，待查看` : '并行对话；拖到边缘后向外滑动可收起';
+        show(completionBadge, completed.length > 0 && !launcherSide);
+        const summary = [running && `${running} 个正在回复`, issues && `${issues} 个需处理`, !issues && completed.length && `${completed.length} 个待查看`].filter(Boolean).join('，');
+        const label = ['并行对话', summary, launcherSide ? '点击或向内滑动展开' : '拖到边缘后向外滑动可收起'].filter(Boolean).join('，');
         launcher.title = label; launcher.setAttribute('aria-label', label);
+        launcherSignature = sig;
+        return true;
     }
-    function applyTheme() { for (const node of [panel, launcher, toast, completionBadge]) node.dataset.night = String(nightMode); }
+    function applyTheme() { for (const node of [panel, launcher, toast, completionBadge]) if (node.dataset.night !== String(nightMode)) node.dataset.night = String(nightMode); }
     function setNightMode(value) {
         nightMode = !!value;
         try { host.localStorage.setItem('parallel-tavern.night-mode', nightMode ? 'on' : 'off'); } catch { /* ignore */ }
@@ -2921,8 +3013,12 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     }
     function render() {
         if (disposed) return;
+        if (confirmId && (!panelOpen || pickerOpen || confirmSession !== controlsKey)) {
+            cancelLater(confirmTimer); confirmId = null;
+        }
         applyTheme(); updateLauncher();
-        launcher.setAttribute('aria-expanded', String(!launcherSide && panelOpen));
+        const expanded = String(!launcherSide && panelOpen);
+        if (launcher.getAttribute('aria-expanded') !== expanded) launcher.setAttribute('aria-expanded', expanded);
         show(panel, panelOpen); picker.hidden = !pickerOpen; show(launcher, true);
         // 重建面板会丢掉焦点（键盘、读屏用户）：记下焦点在哪张卡的哪个按钮上，重建后放回同一位置。
         const focused = doc.activeElement && doc.activeElement !== panel && panel.contains(doc.activeElement) ? focusMark(doc.activeElement) : null;
@@ -2979,7 +3075,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 ? '后台回复未能保存到本设备，刷新后可能丢失。请先切回写入或复制回复。'
                 : `有 ${storageStatus.omitted} 条后台回复超过本地保存容量，刷新后可能丢失。请先切回写入或复制回复。`));
         }
-        overview.append(element('span', 'pt-live-count', `${all.filter(s => stateOf(s, false).busy).length} 正在回复`), element('span', 'pt-ready-count', `${all.filter(s => s.unread).length} 待查看`));
+        const states = all.map(s => stateOf(s, false)), issues = states.filter(s => s.state === 'error' || s.state === 'review').length;
+        overview.append(element('span', 'pt-live-count', `${states.filter(s => s.busy).length} 正在回复`), element('span', 'pt-ready-count', issues ? `${issues} 需处理` : `${all.filter(s => s.unread).length} 待查看`));
         panel.append(overview);
         const section = element('div', 'pt-section-label', '对话'); section.append(element('span', '', `${sessions.size} / ${MAX_SESSIONS}`)); panel.append(section);
         const list = element('div', 'pt-session-list'); panel.append(list);
@@ -3003,7 +3100,25 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             more.setAttribute('aria-expanded', String(controlsKey === session.key)); sessionRow.append(more); card.append(sessionRow);
             if (controlsKey === session.key) {
                 const controls = element('div', 'pt-actions');
-                if (lore) controls.append(button(here ? '世界书管理' : '切换并管理世界书', () => void showLore(session)));
+                const failed = !!jobError(job);
+                const protectedJob = job && (job.readbackPending || job.commitUncertain || job.saveFailed || job.awaitingNativeSave);
+                if (failed && !protectedJob) {
+                    controls.classList.add('pt-review');
+                    if (!here) controls.append(button('切回处理', () => void openSession(session)));
+                    else if (job.attached || job.bgWritten) controls.append(element('span','pt-muted','正在等待酒馆完成处理，已保留任务。'));
+                    else {
+                        const note = element('span','pt-muted',status.code === 'structured_pending'
+                            ? '请先在聊天里核对回复。若不确定，请暂时保留。释放只留诊断，不保留任务里的回复，不改聊天或自动发送。'
+                            : '旧任务挡住了新发送。释放只留诊断，不保留任务里的回复片段。聊天和草稿不变，不会自动发送。');
+                        note.setAttribute('role','status');
+                        controls.append(note, confirmButton('仅留诊断并释放', '确认释放此任务', 'archive:' + job.id, () => {
+                            if (archiveDetached(job, true)) {
+                                controlsKey = null;
+                                notify('旧任务已释放，草稿已保留。需要发送时请手动点击。');
+                            }
+                        }), button('暂时保留', () => { controlsKey = null; render(); }));
+                    }
+                }
                 if (status.busy) controls.append(button('停止生成', () => stopSession(session)));
                 if (here && job?.legacyReview) {
                     const review = job.legacyReview;
@@ -3012,12 +3127,12 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                     controls.append(element('span','pt-muted','确认后再次读档，只解除待核对状态。'));
                 } else if (here && (job?.readbackPending || (replayReviewAt(job) && !jobError(job)))) controls.append(button('重新核对已有回复', () => requestExistingReadback(job)));
                 if (job && !job.nativeReadbackOnly && !replayReviewAt(job) && !job.attached && job.status !== 'running' && job.head && job.mismatch && here && !jobError(job) && markedIndex(job) >= 0) controls.append(button('直接写入原消息', () => void writeDirect(job)));
-                if (job && !job.readbackPending && !job.attached && job.status !== 'running' && here && (job.mismatch || jobError(job))) controls.append((jobError(job) && job.bytes > 0 ? confirmButton('保留错误并释放（仅诊断）', '不会备份回复，再点确认', 'archive:' + session.key, () => { if (archiveDetached(job)) { notify('已保留诊断信息，未备份回复正文。'); render(); } })
-                    : button(jobError(job) ? '保留错误并释放任务' : '保留未写入回复并释放任务（不会加入聊天）', () => { if (archiveDetached(job)) { notify('旧任务记录已保留，不再占用会话。'); render(); } })));
+                if (job && !protectedJob && !failed && !job.attached && job.status !== 'running' && here && job.mismatch) controls.append(button('保留未写入回复并释放任务（不会加入聊天）', () => { if (archiveDetached(job)) { notify('旧任务记录已保留，不再占用会话。'); render(); } }));
                 if (job && !job.attached && job.status !== 'running' && job.head && job.bytes > 0 && !jobError(job)) controls.append(button('复制回复', () => void copyJob(job)));
-                if (job && !job.readbackPending && !job.attached && !job.bgWritten) { const discard = confirmButton('丢弃回复', '再点一次确认丢弃', 'discard:' + session.key, () => drop(job, { abort: true })); discard.classList.add('pt-danger'); controls.append(discard); }
+                if (lore) controls.append(button(here ? '世界书管理' : '切换并管理世界书', () => void showLore(session)));
+                if (job && !failed && !protectedJob && !job.attached && !job.bgWritten) { const discard = confirmButton('丢弃回复', '再点一次确认丢弃', 'discard:' + job.id, () => { if (stillOwnsTask(sessions,session.key,job) && !jobError(job)) drop(job, { abort: true }); }); discard.classList.add('pt-danger'); controls.append(discard); }
                 if (job?.bgWritten && !here) controls.append(element('span', 'pt-muted', '回复已存入聊天，切回即可看'));
-                if (!here) controls.append(job && !job.bgWritten ? confirmButton('关闭会话', job.status === 'running' ? '后台回复会被丢弃，再点确认' : '未写回的回复会被丢弃，再点确认', 'close:' + session.key, () => closeSession(session)) : button('关闭会话', () => closeSession(session)));
+                if (!here && !failed && !protectedJob) controls.append(job && !job.bgWritten ? confirmButton('关闭会话', job.status === 'running' ? '后台回复会被丢弃，再点确认' : '未写回的回复会被丢弃，再点确认', 'close:' + job.id, () => closeSession(session)) : button('关闭会话', () => closeSession(session)));
                 if (!controls.childElementCount) controls.append(element('span', 'pt-muted', '这是当前对话'));
                 card.append(controls);
             }
@@ -3062,7 +3177,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             chatSeenAt = Date.now();
             syncCurrent(); showPending(); updateHandoff(); queueRender(); scheduleReattach(50);
         }
-        settle(); updateLauncher();
+        settle();
+        if (updateLauncher()) scheduleFloatingLayout();
         if (!panelOpen || pickerOpen) return;
         if (menuOpen && cards) {
             const label = panel.querySelector('.pt-fold-count'), value = cards.summary();
@@ -3199,6 +3315,17 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         try { if (/Mobi|Android|iPhone|iPad|iPod|HarmonyOS/i.test(host.navigator.userAgent || '')) return true; } catch { /* ignore */ }
         try { return !!host.matchMedia?.('(pointer:coarse)')?.matches; } catch { return false; }
     };
+    function showBlockedTask(job) {
+        if (!stillOwnsTask(sessions,job.key,job) || current().key !== job.key) return;
+        controlsKey = job.key;
+        panelOpen = true; menuOpen = false; pickerOpen = false; confirmId = null;
+        render();
+        const target = panel.querySelector('.pt-active .pt-actions');
+        if (!target) { notify('已保留上一任务，请在会话操作中查看原因。'); return; }
+        const box = panel.getBoundingClientRect(), rect = target.getBoundingClientRect();
+        if (rect.bottom > box.bottom) panel.scrollTop += rect.bottom - box.bottom + 8;
+        else if (rect.top < box.top) panel.scrollTop += rect.top - box.top - 8;
+    }
     const noteSendIntent = event => {
         // A returned chat can still have a detached response waiting for the
         // scheduled native replay. Starting another manual generation here would
@@ -3214,13 +3341,13 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         let job = isOn() ? sessions.get(current().key)?.job : null;
         if (wantsGeneration && job && handled(job) && !isGenerating() && !nativeStream() && nativeSaving?.() !== true) { drop(job); job = null; }
         const nativeReplayClick = event.type === 'click' && !event.isTrusted && !!replayArm && replayArm.job === job;
-        if (wantsGeneration && !nativeReplayClick) {
+        if (wantsGeneration && !nativeReplayClick && (!jobError(job) || canAutoArchiveFailure(job,jobError(job)))) {
             try { profile?.prepareSend?.(); }
             catch (error) { event.preventDefault(); event.stopImmediatePropagation(); notify(shortError(error)); return; }
         }
         if (wantsGeneration && !nativeReplayClick && manualSaveRetries.has(current().key)) { event.preventDefault(); event.stopImmediatePropagation(); log('send:manual-save-in-flight', {s:sid(current().key)}); return; }
         if (wantsGeneration && !nativeReplayClick && job?.commitUncertain) { event.preventDefault(); event.stopImmediatePropagation(); notify('上次消息后处理结果尚未确认，已保留回复，避免重复处理。'); return; }
-        if (wantsGeneration && !nativeReplayClick && (job?.readbackPending || job?.replayReleasedAt)) { event.preventDefault(); event.stopImmediatePropagation(); requestExistingReadback(job); return; }
+        if (wantsGeneration && !nativeReplayClick && (job?.readbackPending || (job?.replayReleasedAt && !jobError(job)))) { event.preventDefault(); event.stopImmediatePropagation(); requestExistingReadback(job); return; }
         if (wantsGeneration && !nativeReplayClick && (nativeSaveFailures.has(current().key) || job?.saveFailed || job?.awaitingNativeSave)) {
             event.preventDefault(); event.stopImmediatePropagation();
             const key = current().key, owner = job;
@@ -3248,7 +3375,12 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             notify('正在切换或处理回复，请稍后再发送；输入内容会保留。');
             return;
         }
-        if (wantsGeneration && job?.attached && job.status !== 'running' && !nativeReplayClick) { event.preventDefault(); event.stopImmediatePropagation(); settle(); notify('正在确认上一条回复的保存结果；输入内容已保留。'); return; }
+        if (wantsGeneration && job?.attached && job.status !== 'running' && !nativeReplayClick) {
+            event.preventDefault(); event.stopImmediatePropagation(); settle();
+            if (!job.attached && jobError(job)) showBlockedTask(job);
+            else notify('正在确认上一条回复的保存结果，输入内容已保留。');
+            return;
+        }
         if (wantsGeneration && job && !job.attached && !nativeReplayClick) {
             if (canAutoArchiveFailure(job, jobError(job)) && archiveDetached(job)) {
                 if (sendClick || enterSend) sendIntentAt = Date.now();
@@ -3256,7 +3388,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             }
             event.preventDefault(); event.stopImmediatePropagation();
             log('send:blocked-pending-reply', { s: sid(job.key), replay: !!replayArm, mismatch: !!job.mismatch });
-            if (!job.mismatch && !jobError(job)) {
+            if (jobError(job)) showBlockedTask(job);
+            else if (!job.mismatch) {
                 scheduleReattach(50);
                 notify('这份聊天的后台回复正在接回，请稍后再发送；仍可切换其他会话。');
             } else { notify('上一任务结果待确认；可在会话操作中查看原因或安全保留记录。'); scheduleReattach(50); }
