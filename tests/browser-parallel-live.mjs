@@ -7,7 +7,7 @@ const {chromium}=createRequire(import.meta.url)('playwright');
 const src=readFileSync(new URL('../runtime-low-memory.js',import.meta.url),'utf8');
 const browser=await chromium.launch({headless:true,channel:process.argv[2]||undefined});
 try {
-    for(const mode of ['before-headers','mid-stream','late-reader','changed-preset','tool-only','stop-card','replaced-instance','swipe','interrupted']){
+    for(const mode of ['before-headers','mid-stream','late-reader','changed-preset','tool-only','stop-card','replaced-instance','swipe','interrupted','late-swipe','reset']){
         const page=await browser.newPage({offline:true,serviceWorkers:'block',viewport:{width:390,height:800}});
         const errors=[];
         page.on('pageerror',e=>errors.push(e.message));
@@ -24,7 +24,7 @@ try {
             const doc=document, companion={}, encoder=new TextEncoder(), endpoint='/api/backends/chat-completions/generate';
             const chars=['A','B','C'].map(name=>({name,avatar:name+'.png',chat:name}));
             const chats=chars.map(()=>[{mes:'Describe clouds.',is_user:true}]);
-            const swipe=mode==='swipe';
+            const swipe=mode==='swipe'||mode==='late-swipe';
             if(swipe)for(const chat of chats)chat.push({mes:'Old',is_user:false,extra:{},swipe_id:0,
                 swipes:['Old'],swipe_info:[{extra:{test:true}}]});
             const events={}, listeners={}, calls=[], views=[], writes=[], saved=[], turns=[];
@@ -76,9 +76,10 @@ try {
                 const transform=new TransformStream({transform(bytes,ctrl){
                     const chunk=new TextDecoder().decode(bytes);
                     const finish=chunk==='end', tools=mode==='tool-only'&&id===0;
-                    if(mode==='interrupted' && id===0){
+                    if((mode==='interrupted'||mode==='reset') && id===0){
+                        const error=mode==='reset'?'Connection reset by peer (os error 104)':'响应读取中断：连接断开';
                         const frame=finish
-                            ? {id:'normalized',choices:[{delta:{content:'[API 错误]\n响应读取中断：连接断开'},finish_reason:'stop'}]}
+                            ? {id:'normalized',choices:[{delta:{content:'[API 错误]\n'+error},finish_reason:'stop'}]}
                             : {id:'normalized',choices:[{delta:{reasoning_content:'Clouds over water.'},finish_reason:null}]};
                         const data='data: '+JSON.stringify(frame)+'\n\n';
                         ctrl.enqueue(encoder.encode(finish?data+'data: [DONE]\n\n':data.repeat(40)+': keepalive\n\n'.repeat(20)));
@@ -169,6 +170,14 @@ try {
             for(const n of [1,0,2])calls[n].finish();
             await until(()=>!busy&&details().every(x=>x.job?.status!=='running'),'streams never ended');
             await wait(400);
+            if(mode==='late-swipe'){
+                // Advance the isolated test document clock after network EOF.
+                const RealDate=Date;
+                window.Date=class extends RealDate {
+                    static now(){return RealDate.now()+76000;}
+                    constructor(...args){super(...(args.length?args:[RealDate.now()+76000]));}
+                };
+            }
             if(mode==='changed-preset')presets[0]='other';
             if(mode==='replaced-instance'){
                 window.__twintailPlugin__={};
@@ -185,11 +194,12 @@ try {
             }
             if(mode==='tool-only')check(!saved[0]&&details()[0].job?.displayCode==='tool_call_no_text','tool classified as text');
             else if(mode==='interrupted')check(!saved[0]&&details()[0].job?.displayCode==='response_interrupted','interruption written as text');
+            else if(mode==='reset')check(!saved[0]&&details()[0].job?.displayCode==='connection_reset','reset written as text');
             else await until(()=>!details()[0].job,'A readback missing');
             await select(1);await until(()=>!details()[1].job,'B readback missing');
             await select(2);await until(()=>!details()[2].job,'C readback missing');
             for(let n=0;n<3;n++){
-                if((mode==='tool-only'||mode==='interrupted')&&!n)continue;
+                if(['tool-only','interrupted','reset'].includes(mode)&&!n)continue;
                 const expected=(mode==='mid-stream'&&n===0?'a1':'')+presets[n]+'2';
                 check(saved[n]?.[1].mes===expected&&saved[n].length===2,'mismatched message or duplicate');
                 if(swipe){
@@ -197,6 +207,11 @@ try {
                     check(m.swipe_id===1 && m.swipes.length===2 && m.swipes[0]==='Old' && m.swipes[1]===expected
                         && m.swipe_info.length===2 && m.swipe_info[0].extra.test,'invalid stored swipe');
                 }else check(writes.filter(i=>i===n).length===1,'duplicate save');
+            }
+            if(mode==='late-swipe'){
+                const log=runtime.diagnosticReport().log;
+                check(log.filter(x=>x.includes('reply:native-readback-confirmed')&&x.includes('"replay":true')).length>=2,'late readback proof missing');
+                check(writes.length===8,'unexpected second commit');
             }
             check(!stops&&!aborts&&calls.length===3&&adapterCalls===3,'duplicate request or aborted transport');
             check(mode!=='late-reader'||unrelated===turns.length,'unrelated request consumed');

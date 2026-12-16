@@ -1,11 +1,11 @@
-/* 并行对话 0.8.11 — 低内存单页面后台生成（基于 0.6.8-r7）。
+/* 并行对话 0.8.12 — 低内存单页面后台生成（基于 0.6.8-r7）。
  *
  * 不再为每个会话启动第二个酒馆页面（iframe）。切换对话时，只把正在进行的
  * 生成请求留在后台继续接收；切回该对话后，由酒馆原生流程把保存下来的响应
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.8.11';
+const VERSION = '0.8.12';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
@@ -139,7 +139,11 @@ function nativeMessageError(text) {
     // A reader may normalize away the frame id. Keep the status generic:
     // the native message can contain the provider address and other private details.
     if (typeof text !== 'string' || !/^\s*\[API\s*错误\]/.test(text)) return null;
+    if (connectionReset(text)) return '连接被对端重置';
     return /^\s*\[API\s*错误\]\s*响应读取中断/.test(text) ? '响应读取中断' : '宿主返回 API 错误';
+}
+function connectionReset(value) {
+    return /\bconnection reset by peer\b|\bos error 104\b|\bECONNRESET\b/i.test(String(value || '').slice(0,1024));
 }
 function progressWait(job, now = Date.now()) {
     if (job?.status !== 'running' || !job.sig?.stream || !job.startedAt) return null;
@@ -216,6 +220,7 @@ function taskDisplayOutcome(job, error) {
     if (error) {
         const reason = String(error).slice(0, 160);
         if (reason === '响应读取中断') return {state:'error', code:'response_interrupted', label:'响应读取中断 · 未收到完整回复'};
+        if (reason === '连接被对端重置') return {state:'error', code:'connection_reset', label:'连接被对端重置 · 未收到完整回复'};
         if (job.protocolEvidence?.toolOnlyTerminal && ['未收到正文','接口没有返回内容'].includes(reason)) return { state: 'error', code: 'tool_call_no_text', label: '接口以工具调用结束 · 未返回正文（未执行工具）' };
         const uncertain = isUnconfirmedResponse(reason);
         const label = uncertain ? '响应待确认：' + reason : '请求异常：' + reason;
@@ -240,7 +245,7 @@ function archiveDiagnosticRecord(job, error, now) {
     const code = taskDisplayOutcome(job, error)?.code || 'unknown';
     const reason = isUnconfirmedResponse(error) ? 'response_unconfirmed'
         : job.status === 'stopped' ? 'stopped'
-        : job.truncated || error === '响应读取中断' ? 'transport_incomplete'
+        : job.truncated || error === '响应读取中断' || error === '连接被对端重置' ? 'transport_incomplete'
         : http >= 400 ? 'http_error'
         : error === '接口返回拒绝或过滤状态' ? 'provider_refusal'
         : error === '接口返回未完成状态' ? 'provider_incomplete'
@@ -305,6 +310,25 @@ function stoppedReplayIndex(job, chat, text, evidence) {
     // Apply the existing exact-match, swipe and timestamp checks to the observed native attempt.
     const view = {...job, startedAt:evidence.startedAt, finishedAt:replayReviewAt(job)};
     return confirmedReplyIndex(view, chat, text);
+}
+// Network EOF and a later native replay are separate timelines. Only use the
+// replay clock when this very attempt both rendered the message and ended.
+// A match authorizes a read of the existing file, never a save or generation.
+function completedReplayIndex(job, chat, text, evidence) {
+    if (!job?.nativeEnded || !job.replaySig || replayReviewAt(job) || job.status !== 'done'
+        || job.failure || job.truncated || job.commitUncertain || job.detaching || job.pendingDetach
+        || job.bgWritten || job.restored || !text || !Array.isArray(chat)
+        || !(job.head?.status >= 200 && job.head.status < 300)) return -1;
+    const g = evidence?.generation, i = chat.length - 1, message = chat[i];
+    if (!g?.replay || !g.ended || !evidence.ended || g.jobId !== job.id || g.info?.key !== job.key
+        || !message || evidence.message !== message || evidence.index !== i
+        || message.extra?.pt_job || message.extra?.pt_bg || message.extra?.pt_commit_uncertain
+        || (message.extra?.pt_finalized && message.extra.pt_finalized !== job.id)
+        || (message.extra?.pt_ended && message.extra.pt_ended !== job.id)) return -1;
+    const start = g.startedAt, end = evidence.endedAt;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(job.startedAt)
+        || start < job.startedAt || end < start) return -1;
+    return confirmedReplyIndex({...job, startedAt:start, finishedAt:end}, chat, text);
 }
 // Native timestamps may be Date objects in memory and ISO strings in JSON.
 // Normalize only the lossless Date serialization; do not add a time tolerance,
@@ -701,7 +725,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     function jobError(job) {
         if (!job || job.status === 'running') return null;
         if (job.status === 'stopped') return '生成已停止';
-        if (job.failure) return String(job.failure.message || job.failure).slice(0, 160) || '请求失败';
+        if (job.failure) return connectionReset(job.failure.message || job.failure)
+            ? '连接被对端重置' : String(job.failure.message || job.failure).slice(0, 160) || '请求失败';
         if (job.truncated) return '连接中断：响应未完整接收';
         // A restored receipt may contain only a durable-chat pointer, not the original bytes.
         if (job.bgWritten && !job.bytes) return null;
@@ -1243,7 +1268,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         deferredSwitch = null;
         quietPending = 0;
         const info = current(), chat = ctx().chat, last = chat[chat.length - 1];
-        gen = { type, info, replay: !!replayArm, cont: type === 'continue' && last ? { mes: String(last.mes ?? '') } : null,
+        gen = { type, info, startedAt:Date.now(), replay: !!replayArm, cont: type === 'continue' && last ? { mes: String(last.mes ?? '') } : null,
             // 重新生成：酒馆只在页面里删掉旧回复、不存盘。记下它的特征，之后在文件里还能认出它。
             regenOld: type === 'regenerate' && last && !last.is_user ? { date: last.send_date ?? null, len: String(last.mes ?? '').length, head: String(last.mes ?? '').slice(0, 60) } : null };
         fgFinishedKey = null;
@@ -1299,7 +1324,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         if (owner && owner.attached && !owner.detaching && !owner.pendingDetach && finished?.jobId === owner.id && finished.info.key === owner.key) { owner.nativeEnded = true; log('native:ended', {s:sid(owner.key), phase:taskPhase(owner)}); }
         const review = owner && stoppedReplayEvidence.get(owner);
         if (review && review.generation === finished && finished?.jobId === owner.id && finished.info.key === owner.key) {
-            review.ended = true; scheduleReattach(350);
+            review.ended = true; review.endedAt ??= Date.now(); scheduleReattach(350);
         }
         if (!finished || finished.ended) return;
         finished.ended = true;
@@ -2145,10 +2170,12 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         }
         const receipt = receiptIndex(job, c.chat), last = c.chat.length - 1;
         const observed = job.nativeEnded && renderObserved.get(c.chat[last]) === job.id && nativeReplyCandidate(job, c.chat, last);
-        const index = receipt >= 0 ? receipt : observed ? last : confirmedReplyIndex(job, c.chat, parsed(job).text);
+        const evidence = job.replaySig && job.nativeEnded ? stoppedReplayEvidence.get(job) : null;
+        const replayed = evidence ? completedReplayIndex(job, c.chat, parsed(job).text, evidence) : -1;
+        const index = replayed >= 0 ? replayed : receipt >= 0 ? receipt : observed ? last : confirmedReplyIndex(job, c.chat, parsed(job).text);
         // A release or a successful native save is never permission to write.
         // On a failed readback keep this path read-only, including explicit retries.
-        if (job.nativeReadbackOnly || (observed && job.nativeSaveObserved && !c.chat[last].extra?.pt_job)) {
+        if (replayed >= 0 || job.nativeReadbackOnly || (observed && job.nativeSaveObserved && !c.chat[last].extra?.pt_job)) {
             if (reattachBusy || job.commitUncertain || job.awaitingNativeSave || job.pendingDetach) return false;
             job.nativeReadbackOnly = true;
             reattachBusy = true;
@@ -2168,11 +2195,13 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 job.nativeSnapshot = expected;
                 await verifyChatMessage(job.key, expected);
                 if (disposed || current().key !== job.key || !stillOwnsTask(sessions,job.key,job)) return false;
+                if (replayed >= 0 && (stoppedReplayEvidence.get(job) !== evidence
+                    || completedReplayIndex(job,ctx().chat,parsed(job).text,evidence) !== index)) throw new Error('接回任务在核对期间已变化');
                 if (ctx().chat[index] !== message || index !== ctx().chat.length - 1 || !stoppedReplaySnapshotMatches(message,expected)
                     || message.is_user || message.is_system || jobError(job) || nativeSaveChains.has(job.key) || nativeSaveFailures.has(job.key)
                     || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true) throw new Error('核对期间原生消息或保存状态已变化');
                 job.nativeSaveConfirmed = true;
-                log('reply:native-readback-confirmed', {s:sid(job.key), index});
+                log('reply:native-readback-confirmed', {s:sid(job.key), index, replay:replayed>=0});
                 drop(job); return true;
             } catch (cause) {
                 if (!disposed && current().key === job.key && stillOwnsTask(sessions,job.key,job)) {

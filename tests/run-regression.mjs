@@ -18,6 +18,7 @@ const required = new Map([
   ['stream-owner-089.mjs',57],
   ['host-reader-810.mjs',24],
   ['interrupted-stream-811.mjs',30],
+  ['late-replay-812.mjs',53],
 ]);
 const version = JSON.parse(read('manifest.json')).version;
 for (const path of ['index.js','runtime-low-memory.js']) {
