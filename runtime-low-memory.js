@@ -1,11 +1,11 @@
-/* 并行对话 0.8.13 — 低内存单页面后台生成（基于 0.6.8-r7）。
+/* 并行对话 0.8.14 — 低内存单页面后台生成（基于 0.6.8-r7）。
  *
  * 不再为每个会话启动第二个酒馆页面（iframe）。切换对话时，只把正在进行的
  * 生成请求留在后台继续接收；切回该对话后，由酒馆原生流程把保存下来的响应
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.8.13';
+const VERSION = '0.8.14';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
@@ -360,6 +360,64 @@ function stoppedReplaySnapshotDifferences(message, expected) {
 }
 function stoppedReplaySnapshotMatches(message, expected) {
     return stoppedReplaySnapshotDifferences(message, expected).length === 0;
+}
+
+// A chat switch replaces the message object. Only carry the original
+// render's identity and timestamps across restarts, never a copy of chat.
+function readbackStamp(job, expected) {
+    const {index, swipe, genStarted, genFinished, sendDate} = expected;
+    return {task:job.id, index, swipe, genStarted, genFinished, sendDate};
+}
+function readbackReason(code) {
+    return ({
+        location:'原消息或分支已切换，请回到生成时的最后一条回复。',
+        snapshot:'正文、分支或生成时间与原记录不同。',
+        storage:'聊天文件与当前回复不一致，或暂时无法读取。',
+        changed:'核对时聊天或任务发生了变化。',
+        saving:'酒馆仍在保存或生成，请等它结束后再核对。',
+        save_failed:'酒馆报告保存失败，已保留原任务。',
+        legacy:'旧版任务缺少回放记录，无法安全确认这条分支。',
+        incomplete:'响应没有完整结束，不能确认存档。',
+    })[code] || '尚未确认已有回复的保存记录';
+}
+function legacySwipeMatches(m, expected) {
+    const slot = m?.swipe_info?.[expected.swipe];
+    if (!slot || m.swipes?.length !== expected.swipe + 1 || m.swipes.indexOf(expected.text) !== expected.swipe) return false;
+    const start = chatTimestamp(expected.genStarted), end = chatTimestamp(expected.genFinished), sent = chatTimestamp(expected.sendDate);
+    return start > 0 && start <= sent && sent <= end && end <= Date.now()
+        && samePersistedTimestamp(slot.gen_started, expected.genStarted) && samePersistedTimestamp(slot.gen_finished, expected.genFinished)
+        && samePersistedTimestamp(slot.send_date, expected.sendDate)
+        && [m.extra,slot.extra].every(x => !x?.pt_job && !x?.pt_bg && !x?.pt_commit_uncertain && !x?.pt_finalized && !x?.pt_ended);
+}
+function pendingNativeIndex(job, chat, text) {
+    if (!job?.readbackPending || !job.nativeReadbackOnly || !job.id || !job.avatar || !job.chatId || job.key !== `${job.avatar}\n${job.chatId}`
+        || job.status !== 'done' || job.failure || job.truncated || job.commitUncertain || job.bgWritten || replayReviewAt(job)
+        || !(job.head?.status >= 200 && job.head.status < 300) || !Array.isArray(chat)
+        || !Number.isFinite(job.startedAt) || !Number.isFinite(job.finishedAt) || job.startedAt <= 0 || job.finishedAt < job.startedAt) return -1;
+    const index = chat.length - 1, m = chat[index], snapshot = job.nativeSnapshot;
+    if (!m || m.is_user || m.is_system || m.extra?.pt_job || m.extra?.pt_bg || m.extra?.pt_commit_uncertain || nativeMessageError(m.mes)) return -1;
+    const stamp = job.nativeStamp;
+    if (stamp) {
+        if (stamp.task !== job.id || stamp.index !== index || stamp.swipe !== (m.swipe_id ?? null)
+            || !samePersistedTimestamp(m.gen_started,stamp.genStarted) || !samePersistedTimestamp(m.gen_finished,stamp.genFinished)
+            || !samePersistedTimestamp(m.send_date,stamp.sendDate)) return -1;
+        if (snapshot) {
+            if ((!job.nativeEnded && !job.restored) || snapshot.index !== index || !stoppedReplaySnapshotMatches(m,snapshot)) return -1;
+        } else if (!job.restored) return -1;
+        // A live snapshot includes exact post-processed text and every swipe.
+        // After restart require exact reader output plus the saved timestamps.
+        const view = {...job, finishedAt:chatTimestamp(stamp.genFinished)};
+        if (!view.finishedAt || !nativeReplyCandidate(view,chat,index)) return -1;
+        return snapshot && !job.restored ? index : confirmedReplyIndex(view,chat,text);
+    }
+    // Old builds did not store a replay clock. Only a unique final swipe with
+    // matching per-swipe timestamps is eligible for a human-confirmed second read.
+    if (!job.restored || job.type !== 'swipe' || !job.sig?.hostStream || !job.sig.stream || !text?.trim()
+        || !Number.isInteger(job.swipeIndex) || job.swipeIndex < 1 || chatTimestamp(m.gen_started) < job.finishedAt
+        || !stableSwipeState(m,true)) return -1;
+    const expected = {swipe:job.swipeIndex,text,genStarted:m.gen_started,genFinished:m.gen_finished,sendDate:m.send_date};
+    if (!legacySwipeMatches(m,expected)) return -1;
+    return confirmedReplyIndex({...job,finishedAt:chatTimestamp(m.gen_finished)},chat,text);
 }
 
 function confirmedReplyIndex(job, chat, text) {
@@ -769,7 +827,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 if (size + body.length > STORE_LIMIT) { omitted++; continue; }
                 size += body.length;
                 list.push({ id: job.id, key: job.key, avatar: job.avatar, name: job.name, chatId: job.chatId, type: job.type, sig: job.sig,
-                    replayReleasedAt:job.replayReleasedAt || null, nativeReadbackOnly:!!job.nativeReadbackOnly,
+                    replayReleasedAt:job.replayReleasedAt || null, nativeReadbackOnly:!!job.nativeReadbackOnly, nativeStamp:job.nativeStamp || null,
                     head: job.head || {status: 0, type: 'application/json'}, commitUncertain: !!job.commitUncertain, status: job.status, created: job.created, mismatch: !!job.mismatch, failure: job.failure ? { message: String(job.failure.message || job.failure).slice(0,160) } : null, saveFailed: !!job.saveFailed, readbackPending: !!job.readbackPending, replayStoppedAt: job.replayStoppedAt || null, awaitingNativeSave: !!job.awaitingNativeSave, baseLength: job.baseLength, cont: job.bgWritten ? null : job.cont, regenOld: job.regenOld, swipeIndex: job.swipeIndex, finishedAt: job.finishedAt, truncated: !!job.truncated, bgWritten: !!job.bgWritten, bgIndex: job.bgIndex, startedAt: job.startedAt, body });
             }
             if (list.length) host.localStorage.setItem(STORE, JSON.stringify(list));
@@ -1372,11 +1430,13 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         if (disposed || current().key !== key || !saved || saved.is_user || saved.is_system || !stableSwipeState(saved, expected.swipe !== null) || String(saved.mes ?? '') !== expected.text || (expected.swipeValues && (saved.swipes.length !== expected.swipeValues.length || expected.swipeValues.some((value, i) => saved.swipes[i] !== value))) || (expected.swipe !== null && Number(saved.swipe_id) !== expected.swipe) || (expected.receipt && saved.extra?.pt_finalized !== expected.receipt) || (expected.ended && saved.extra?.pt_ended !== expected.ended)) throw new Error('未确认回复已保存，原任务仍保留');
         if (expected.stoppedReplay || expected.nativeReadback) {
             const differences = stoppedReplaySnapshotDifferences(saved, expected);
+            if (expected.legacy && !legacySwipeMatches(saved, expected)) differences.push('swipe_metadata');
             if (differences.length) {
                 log('save:readback-mismatch-fields', {s:sid(key), index:expected.index, fields:differences});
                 throw new Error('持久化记录与原消息不一致：' + differences.join(', '));
             }
         }
+        if (expected.nativeReadback && data.length !== expected.index + 2) throw new Error('已保存的最后一条消息发生变化');
         log('save:readback-confirmed', {s:sid(key), index:expected.index});
     }
     function messageSnapshot(index, message) { if (!stableSwipeState(message)) throw new Error('回复分支尚不完整，不能确认保存'); return {index, text:message.mes, swipe:message.swipe_id == null ? null : message.swipe_id, swipeValues:Array.isArray(message.swipes) ? message.swipes.slice() : null, receipt:message.extra?.pt_finalized || null, ended:message.extra?.pt_ended || null}; }
@@ -2142,12 +2202,16 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     }
     async function reconcileExisting(job) {
         const retryReadback = arguments[1]?.retryReadback === true;
+        const review = arguments[1]?.review;
+        if (retryReadback) job.readbackStage = nativeSaveFailures.has(job.key) ? 'save_failed' : 'saving';
         if (disposed || current().key !== job.key || job.status === 'running' || job.detaching || job.pendingDetach || nativeSaveChains.has(job.key) || nativeSaveFailures.has(job.key) || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true) return false;
+        if (retryReadback) job.readbackStage = 'location';
         if (replayReviewAt(job)) return verifyStoppedReplay(job, retryReadback);
         const c = ctx(), error = jobError(job);
         if (job.readbackPending && !retryReadback) return false;
         if (retryReadback && (!job.readbackPending || (!error && !job.nativeReadbackOnly))) return false;
         if (error) {
+            if (retryReadback) job.readbackStage = isUnconfirmedResponse(error) ? 'location' : 'incomplete';
             const recovered = recoveryReceiptIndex(job, c.chat, error);
             if (recovered < 0 || (!retryReadback && (job.receiptReadbackAttempted || job.saveFailed)) || job.awaitingNativeSave || reattachBusy) return false;
             const existing = c.chat[recovered];
@@ -2163,7 +2227,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 drop(job); return true;
             } catch (cause) {
                 if (!disposed && current().key === job.key && stillOwnsTask(sessions, job.key, job)) {
-                    job.saveFailed = true; job.readbackPending = true; persist();
+                    job.saveFailed = true; job.readbackPending = true; job.readbackStage = 'storage'; persist();
                 }
                 logError('reply-existing-receipt', cause); return true;
             } finally { reattachBusy = false; }
@@ -2172,41 +2236,71 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const observed = job.nativeEnded && renderObserved.get(c.chat[last]) === job.id && nativeReplyCandidate(job, c.chat, last);
         const evidence = job.replaySig && job.nativeEnded ? stoppedReplayEvidence.get(job) : null;
         const replayed = evidence ? completedReplayIndex(job, c.chat, parsed(job).text, evidence) : -1;
-        const index = replayed >= 0 ? replayed : receipt >= 0 ? receipt : observed ? last : confirmedReplyIndex(job, c.chat, parsed(job).text);
+        const direct = replayed >= 0 ? replayed : receipt >= 0 ? receipt : observed ? last : confirmedReplyIndex(job, c.chat, parsed(job).text);
+        const oldReplyUncertain = job.restored && receipt < 0 && (direct < 0 || !!job.legacyReview
+            || !Number.isFinite(job.finishedAt) || job.finishedAt < job.startedAt || (job.type === 'swipe' && chatTimestamp(c.chat[last]?.gen_finished) < job.finishedAt));
+        const retryNative = retryReadback && job.nativeReadbackOnly && (!!job.nativeStamp || oldReplyUncertain);
+        const legacy = retryNative && !job.nativeStamp;
+        const index = retryNative ? pendingNativeIndex(job,c.chat,parsed(job).text) : direct;
         // A release or a successful native save is never permission to write.
         // On a failed readback keep this path read-only, including explicit retries.
         if (replayed >= 0 || job.nativeReadbackOnly || (observed && job.nativeSaveObserved && !c.chat[last].extra?.pt_job)) {
-            if (reattachBusy || job.commitUncertain || job.awaitingNativeSave || job.pendingDetach) return false;
+            if (reattachBusy || job.commitUncertain || job.awaitingNativeSave || job.pendingDetach || !stillOwnsTask(sessions,job.key,job)) return false;
             job.nativeReadbackOnly = true;
             reattachBusy = true;
+            let stage = legacy ? 'legacy' : retryNative ? 'snapshot' : 'location';
             try {
                 const message = c.chat[index];
                 if (index < 0 || !message || (!job.nativeEnded && !job.restored && receipt < 0)
                     || typeof message.mes !== 'string' || !message.mes.trim() || /^(?:\.{3}|…)$|^\[API 错误\]/.test(message.mes.trim())
                     || (message.extra?.pt_finalized && message.extra.pt_finalized !== job.id)
-                    || (message.extra?.pt_ended && message.extra.pt_ended !== job.id)) throw new Error('没有可核对的同一条原生回复');
-                const expected = job.nativeSnapshot ?? {
-                    ...messageSnapshot(index,message), nativeReadback:true,
+                    || (message.extra?.pt_ended && message.extra.pt_ended !== job.id)) throw new Error(stage);
+                stage = 'snapshot';
+                const expected = job.nativeSnapshot ?? job.legacyReview ?? {
+                    ...messageSnapshot(index,message), nativeReadback:true, legacy:!!legacy,
                     genStarted:persistedTimestamp(message.gen_started), genFinished:persistedTimestamp(message.gen_finished),
                     sendDate:persistedTimestamp(message.send_date),
                 };
-                if (expected.index !== index || !stoppedReplaySnapshotMatches(message,expected)) throw new Error('原生回复已变化');
-                // In memory only. Do not copy text or swipes into diagnostic or persistence records.
-                job.nativeSnapshot = expected;
-                await verifyChatMessage(job.key, expected);
-                if (disposed || current().key !== job.key || !stillOwnsTask(sessions,job.key,job)) return false;
-                if (replayed >= 0 && (stoppedReplayEvidence.get(job) !== evidence
-                    || completedReplayIndex(job,ctx().chat,parsed(job).text,evidence) !== index)) throw new Error('接回任务在核对期间已变化');
-                if (ctx().chat[index] !== message || index !== ctx().chat.length - 1 || !stoppedReplaySnapshotMatches(message,expected)
-                    || message.is_user || message.is_system || jobError(job) || nativeSaveChains.has(job.key) || nativeSaveFailures.has(job.key)
-                    || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true) throw new Error('核对期间原生消息或保存状态已变化');
+                if (expected.index !== index || !stoppedReplaySnapshotMatches(message,expected)) throw new Error(stage);
+                if (!legacy) {
+                    job.nativeSnapshot = expected;
+                    job.nativeStamp ??= readbackStamp(job,expected);
+                }
+                const owns = () => !disposed && current().key === job.key && stillOwnsTask(sessions,job.key,job);
+                const saving = () => nativeSaveChains.has(job.key) || nativeSaving?.() === true;
+                const busy = () => isGenerating() || isSwiping() || nativeStream();
+                // A successful file read can race the host's own trailing save.
+                // Wait briefly and re-read once. Never replay, save, or poll on failure.
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    stage = 'storage';
+                    const seq = nativeSaveSequence.get(job.key);
+                    await verifyChatMessage(job.key, expected);
+                    if (!owns()) return false;
+                    stage = 'changed';
+                    if (replayed >= 0 && (stoppedReplayEvidence.get(job) !== evidence
+                        || completedReplayIndex(job,ctx().chat,parsed(job).text,evidence) !== index)) throw new Error(stage);
+                    if (ctx().chat[index] !== message || index !== ctx().chat.length - 1 || !stoppedReplaySnapshotMatches(message,expected)
+                        || message.is_user || message.is_system || jobError(job) || job.commitUncertain || job.detaching || job.pendingDetach
+                        || (retryNative && pendingNativeIndex(job,ctx().chat,parsed(job).text) !== index)) throw new Error(stage);
+                    if (nativeSaveFailures.has(job.key)) { stage='save_failed'; throw new Error(stage); }
+                    stage = 'saving';
+                    if (busy() || nativeSaveSequence.get(job.key) !== seq) throw new Error(stage);
+                    if (!saving()) break;
+                    if (attempt || !await waitFor(()=>!owns() || !saving(),1200) || !owns() || busy() || nativeSaveFailures.has(job.key)) throw new Error(stage);
+                }
+                if (legacy && (!review || review !== job.legacyReview)) {
+                    job.legacyReview = expected;
+                    job.readbackStage = 'confirm_branch'; queueRender();
+                    log('reply:legacy-branch-review', {s:sid(job.key),index});
+                    return true;
+                }
                 job.nativeSaveConfirmed = true;
-                log('reply:native-readback-confirmed', {s:sid(job.key), index, replay:replayed>=0});
+                log('reply:native-readback-confirmed', {s:sid(job.key), index, replay:replayed>=0, retry:!!retryNative, legacy:!!legacy});
                 drop(job); return true;
-            } catch (cause) {
+            } catch {
                 if (!disposed && current().key === job.key && stillOwnsTask(sessions,job.key,job)) {
-                    job.readbackPending = true; persist(); queueRender();
-                    log('reply:native-readback-pending', {s:sid(job.key), task:job.id, index});
+                    job.readbackPending = true; job.readbackStage = stage; job.legacyReview = null; persist(); queueRender();
+                    log('reply:native-readback-pending', {s:sid(job.key), task:job.id, index, stage});
                 }
                 return true;
             } finally { reattachBusy = false; }
@@ -2230,6 +2324,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         } finally { reattachBusy = false; }
     }
     function requestExistingReadback(job) {
+        const review = arguments[1];
         const key = job?.key;
         if (!key || disposed || current().key !== key || !stillOwnsTask(sessions, key, job) || (!job.readbackPending && !replayReviewAt(job))) return;
         if (manualSaveRetries.has(key)) return;
@@ -2238,13 +2333,18 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         }
         const flight = singleFlight(manualSaveRetries, key, async () => {
             if (disposed || current().key !== key || !stillOwnsTask(sessions, key, job) || switching || reattachBusy || isGenerating() || isSwiping() || nativeStream() || nativeSaving?.() === true) throw new Error('会话状态已改变');
-            const confirmed = await reconcileExisting(job, {retryReadback:true});
-            if (!confirmed || sessions.get(key)?.job) throw new Error('尚未确认已有回复的保存记录');
+            const confirmed = await reconcileExisting(job, {retryReadback:true, review});
+            if (confirmed && stillOwnsTask(sessions,key,job) && job.legacyReview) return 'review';
+            if (!confirmed || sessions.get(key)?.job) throw new Error(readbackReason(job.readbackStage));
         });
         if (!flight.started) return;
         notify('正在核对已有记录，不会重新生成或保存。');
-        void flight.promise.then(() => {
-            if (!disposed && current().key === key) { queueRender(); notify('已有回复核对完成。'); }
+        void flight.promise.then(result => {
+            if (!disposed && current().key === key) {
+                queueRender();
+                if (result === 'review') notify('旧版记录已匹配，请在会话操作中确认分支和时间。');
+                else if (!sessions.get(key)?.job) notify('已有回复核对完成。');
+            }
         }, error => {
             if (!disposed && current().key === key && stillOwnsTask(sessions, key, job)) notify('核对未完成，任务仍保留：' + shortError(error));
         });
@@ -2356,7 +2456,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             replyStorage: { ...storageStatus, manualSaveRetries: manualSaveRetries.size },
             backgroundWrite: { safeNativeCommit: settings.safeNativeCommit !== false, enabled: bgEnabled(), progress: settings.backgroundProgress === true, blocked: bgBlocked, active: bgActive, fast: settings.safeNativeCommit === false && settings.fastWriteBack !== false },
             sessions: [...sessions.values()].map(s => ({ s: sid(s.key), here: s.key === curKey, unread: s.unread,
-                job: s.job ? { task: s.job.id, hostTrace: s.job.hostTrace || null, replayReleasedAt: s.job.replayReleasedAt || null, replayStoppedAt: s.job.replayStoppedAt || null, protocolEvidence: (jobError(s.job), s.job.protocolEvidence || null), readbackPending: !!s.job.readbackPending, type: s.job.type, phase: taskPhase(s.job), displayCode: taskDisplayOutcome(s.job, jobError(s.job))?.code ?? null, nativeEnded: !!s.job.nativeEnded, nativeSaveObserved: !!s.job.nativeSaveObserved, nativeSaveConfirmed: !!s.job.nativeSaveConfirmed, bgWritten: !!s.job.bgWritten, saveFailed: !!s.job.saveFailed, awaitingNativeSave: !!s.job.awaitingNativeSave, truncated: !!s.job.truncated, status: s.job.status, commitUncertain: !!s.job.commitUncertain, attached: s.job.attached, detaching: s.job.detaching, http: s.job.head?.status ?? null, bytes: s.job.bytes, created: s.job.created, mismatch: !!s.job.mismatch } : null })),
+                job: s.job ? { task: s.job.id, hostTrace: s.job.hostTrace || null, replayReleasedAt: s.job.replayReleasedAt || null, replayStoppedAt: s.job.replayStoppedAt || null, protocolEvidence: (jobError(s.job), s.job.protocolEvidence || null), readbackPending: !!s.job.readbackPending, readbackStage:s.job.readbackStage || null, type: s.job.type, phase: taskPhase(s.job), displayCode: taskDisplayOutcome(s.job, jobError(s.job))?.code ?? null, nativeEnded: !!s.job.nativeEnded, nativeSaveObserved: !!s.job.nativeSaveObserved, nativeSaveConfirmed: !!s.job.nativeSaveConfirmed, bgWritten: !!s.job.bgWritten, saveFailed: !!s.job.saveFailed, awaitingNativeSave: !!s.job.awaitingNativeSave, truncated: !!s.job.truncated, status: s.job.status, commitUncertain: !!s.job.commitUncertain, attached: s.job.attached, detaching: s.job.detaching, http: s.job.head?.status ?? null, bytes: s.job.bytes, created: s.job.created, mismatch: !!s.job.mismatch } : null })),
             errors, log: logs.map(entry => entry.length > 2 ? `${entry[0]} ${entry[1]} ${JSON.stringify(entry[2])}` : `${entry[0]} ${entry[1]}`),
         };
     }
@@ -2665,7 +2765,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         node.addEventListener('click', e => { if (suppressClick && e.detail > 0) { suppressClick = false; e.preventDefault(); e.stopImmediatePropagation(); } }, true);
     }
     draggable(launcher, () => true);
-    draggable(panel, target => !!target.closest?.('.pt-heading'));
+    draggable(panel, target => !!target.closest?.('.pt-heading, .pt-w-caption'));
     function keepFloatingVisible() {
         if (disposed) return;
         const b = floatingBounds();
@@ -2673,6 +2773,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const compact = width < 600 || height < 500;
         const panelReserve = compact ? (launcher.offsetHeight || 56) + 18 : 146;
         const set = (e, k, v) => { if (e.style.getPropertyValue(k) !== v) e.style.setProperty(k, v, 'important'); };
+        set(panel, '--pt-books-space', Math.max(1, height - panelReserve - 3) + 'px');
         for (const node of [launcher, panel]) {
             set(node, 'max-width', `${width}px`);
             if (node === panel) { set(node, 'width', `${Math.min(364, width)}px`); set(node, 'max-height', `${Math.max(1, height - panelReserve)}px`); }
@@ -2827,6 +2928,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const focused = doc.activeElement && doc.activeElement !== panel && panel.contains(doc.activeElement) ? focusMark(doc.activeElement) : null;
         // 先填内容再定位：面板高度随内容变化，按旧高度定位会把下半截推到屏幕外。
         if (panelOpen) buildPanel();
+        panel.classList.toggle('pt-lore-open', panelOpen && pickerOpen && picker.firstElementChild?.classList.contains('pt-books'));
         if (focused && !panel.contains(doc.activeElement)) restoreFocus(focused);
         keepFloatingVisible();
     }
@@ -2903,12 +3005,17 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 const controls = element('div', 'pt-actions');
                 if (lore) controls.append(button(here ? '世界书管理' : '切换并管理世界书', () => void showLore(session)));
                 if (status.busy) controls.append(button('停止生成', () => stopSession(session)));
-                if (here && (job?.readbackPending || (replayReviewAt(job) && !jobError(job)))) controls.append(button('重新核对已有回复', () => requestExistingReadback(job)));
+                if (here && job?.legacyReview) {
+                    const review = job.legacyReview;
+                    const clock = new Date(chatTimestamp(review.genFinished)).toTimeString().slice(0,8);
+                    controls.append(button(`确认第 ${review.swipe+1} 个分支 · ${clock}`,()=>requestExistingReadback(job,review)));
+                    controls.append(element('span','pt-muted','确认后再次读档，只解除待核对状态。'));
+                } else if (here && (job?.readbackPending || (replayReviewAt(job) && !jobError(job)))) controls.append(button('重新核对已有回复', () => requestExistingReadback(job)));
                 if (job && !job.nativeReadbackOnly && !replayReviewAt(job) && !job.attached && job.status !== 'running' && job.head && job.mismatch && here && !jobError(job) && markedIndex(job) >= 0) controls.append(button('直接写入原消息', () => void writeDirect(job)));
-                if (job && !job.attached && job.status !== 'running' && here && (job.mismatch || jobError(job))) controls.append((jobError(job) && job.bytes > 0 ? confirmButton('保留错误并释放（仅诊断）', '不会备份回复，再点确认', 'archive:' + session.key, () => { if (archiveDetached(job)) { notify('已保留诊断信息，未备份回复正文。'); render(); } })
+                if (job && !job.readbackPending && !job.attached && job.status !== 'running' && here && (job.mismatch || jobError(job))) controls.append((jobError(job) && job.bytes > 0 ? confirmButton('保留错误并释放（仅诊断）', '不会备份回复，再点确认', 'archive:' + session.key, () => { if (archiveDetached(job)) { notify('已保留诊断信息，未备份回复正文。'); render(); } })
                     : button(jobError(job) ? '保留错误并释放任务' : '保留未写入回复并释放任务（不会加入聊天）', () => { if (archiveDetached(job)) { notify('旧任务记录已保留，不再占用会话。'); render(); } })));
                 if (job && !job.attached && job.status !== 'running' && job.head && job.bytes > 0 && !jobError(job)) controls.append(button('复制回复', () => void copyJob(job)));
-                if (job && !job.attached && !job.bgWritten) { const discard = confirmButton('丢弃回复', '再点一次确认丢弃', 'discard:' + session.key, () => drop(job, { abort: true })); discard.classList.add('pt-danger'); controls.append(discard); }
+                if (job && !job.readbackPending && !job.attached && !job.bgWritten) { const discard = confirmButton('丢弃回复', '再点一次确认丢弃', 'discard:' + session.key, () => drop(job, { abort: true })); discard.classList.add('pt-danger'); controls.append(discard); }
                 if (job?.bgWritten && !here) controls.append(element('span', 'pt-muted', '回复已存入聊天，切回即可看'));
                 if (!here) controls.append(job && !job.bgWritten ? confirmButton('关闭会话', job.status === 'running' ? '后台回复会被丢弃，再点确认' : '未写回的回复会被丢弃，再点确认', 'close:' + session.key, () => closeSession(session)) : button('关闭会话', () => closeSession(session)));
                 if (!controls.childElementCount) controls.append(element('span', 'pt-muted', '这是当前对话'));

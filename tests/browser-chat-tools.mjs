@@ -8,12 +8,12 @@ const read = name => readFileSync(new URL('../' + name,import.meta.url),'utf8');
 const browser = await chromium.launch({channel:process.argv[2] || undefined,headless:true});
 const errors = [], requests = [];
 try {
-    for (const width of [360, 412]) {
-        const page = await browser.newPage({viewport:{width,height:780},offline:true,serviceWorkers:'block'});
+    for (const width of [320, 360, 412]) {
+        const page = await browser.newPage({viewport:{width,height:width===320?580:780},offline:true,serviceWorkers:'block'});
         page.on('pageerror',e=>errors.push(e.message));
         await page.route('**/*',route=>{
             if (route.request().url()==='https://test.invalid/') return route.fulfill({
-                contentType:'text/html',body:'<div id="chat"></div><textarea id="send_textarea"></textarea><button id="WIDrawerIcon"></button><button id="world_create_button"></button>',
+                contentType:'text/html',body:'<div id="chat"></div><textarea id="send_textarea"></textarea><button id="WIDrawerIcon"></button><button id="world_create_button"></button><button id="world_import_button"></button><button id="world_button"></button><button id="persona_lore_button"></button><div id="import_character_info"></div><div id="set_character_world"></div>',
             });
             requests.push(route.request().resourceType()); return route.abort();
         });
@@ -34,15 +34,22 @@ try {
             const eventTypes=Object.fromEntries(['CHAT_CHANGED','WORLDINFO_ENTRIES_LOADED','WORLDINFO_UPDATED','GENERATION_ENDED','APP_READY','CHARACTER_MESSAGE_RENDERED'].map(n=>[n,n]));
             const eventSource={on(n,f){(listeners[n]??=[]).push(f);},removeListener(n,f){listeners[n]=listeners[n].filter(x=>x!==f);}};
             const emit=async n=>{for(const f of listeners[n]||[])await f();};
-            const wi={ world_names:['Shared','Rain','Cloud','Local','River','<b>Safe name</b>'],selected_world_info:['Shared'],world_info:{},
-                loadWorldInfo:async name=>({entries:{0:{uid:0,world:'wrong',key:[name]}}}),
+            const wi={ world_names:['Shared','Rain','Cloud','Local','River','Identity','<b>Safe name</b>','雨'.repeat(80)],selected_world_info:['Shared'],world_info:{},
+                loadWorldInfo:async name=>({entries:{0:{uid:0,comment:'Weather',world:'wrong',key:[name]},1:{uid:1,comment:'Lake',key:['water']}}}),
+                openWorldInfoEntry:(name,uid)=>{entry=[name,uid];},importWorldInfo:async file=>{imported.push([file.name,JSON.parse(await file.text())]);},
+                importEmbeddedWorldInfo:arg=>{embedded=arg;},
                 openWorldInfoEditor:name=>{opened=name;},assignLorebookToChat:({shiftKey})=>{assigned=shiftKey;},
             };
-            let opened,assigned,created=0,global=0,saves=0,busy=false;
+            let opened,assigned,created=0,global=0,saves=0,busy=false,owner=0,character=false,persona=false,pickers=0,embedded,entry;
+            const imported=[];
+            window.jQuery=()=>({data:()=>owner});
+            $('#world_button').onclick=e=>character=e.shiftKey;
+            $('#persona_lore_button').onclick=e=>persona=e.shiftKey;
+            $('#world_import_button').onclick=()=>pickers++;
             $('#WIDrawerIcon').onclick=()=>global++;
             $('#world_create_button').onclick=()=>created++;
             const ctx={eventTypes,eventSource,chat:[{mes:'Weather',is_user:false,extra:{}}],characterId:0,chatId:'First',
-                characters:[{name:'A',chat:'First',avatar:'a.png',data:{extensions:{world:'Rain'}}}],chatMetadata:{world_info:'Cloud'}};
+                characters:[{name:'A',chat:'First',avatar:'a.png',data:{extensions:{world:'Rain'},character_book:{entries:[]}}}],chatMetadata:{world_info:'Cloud'},powerUserSettings:{persona_description_lorebook:'Identity'}};
             const old=JSON.stringify(ctx.chat);
             const settings={parallelEnabled:true,completionAlert:false};
             window.SillyTavern={getContext:()=>ctx};
@@ -58,23 +65,33 @@ try {
                 if(!$('#pt-panel .pt-actions'))click('会话操作');
                 click('世界书管理');
             };
-            const input=name=>[...document.querySelectorAll('.pt-book-label')].find(x=>x.querySelector('.pt-book-title').firstChild.textContent===name)?.querySelector('input');
+            const has=label=>[...document.querySelectorAll('#pt-panel button')].some(x=>x.getAttribute('aria-label')===label);
+            const type=(selector,value)=>{const n=$(selector);n.value=value;n.dispatchEvent(new Event('input',{bubbles:true}));};
+            const layout=()=>{
+                const frame=$('#pt-panel'),area=$('.pt-w-scroll');
+                check(frame.clientWidth+1>=frame.scrollWidth&&area.clientWidth+1>=area.scrollWidth,'horizontal overflow');
+                check(area.getBoundingClientRect().height>50&&area.getBoundingClientRect().bottom<=innerHeight,'book list cannot scroll');
+                check([...frame.querySelectorAll('.pt-w-action')].every(x=>x.closest('[hidden]')||x.offsetHeight>=40&&x.offsetWidth>=40),'small button');
+                check(frame.getBoundingClientRect().top>=0&&frame.getBoundingClientRect().bottom<=innerHeight,'invisible controls');
+            };
             const scan=async()=>{
-                const p={globalLore:[{world:'Shared'}],characterLore:[{world:'Rain'}],chatLore:[{world:'Cloud'}],personaLore:[]};
+                const p={globalLore:[{world:'Shared'}],characterLore:[{world:'Rain'}],chatLore:[{world:'Cloud'}],personaLore:[{world:'Identity'}]};
                 for(const f of listeners.WORLDINFO_ENTRIES_LOADED)await f(p);
                 return p;
             };
             if(innerWidth>400)runtime.setNightMode(true);
-            manager();
-            check(input('Rain').disabled&&input('Rain').checked&&input('Cloud').disabled,'automatic binding');
-            check(input('Shared').checked&&!input('Local').checked,'default selection');
-            check(input('<b>Safe name</b>')&&!$('.pt-books b'),'book names must be inert');
-            check($('#pt-panel').scrollWidth<=$('#pt-panel').clientWidth+1,'horizontal overflow');
-            check($('.pt-book-footer').getBoundingClientRect().bottom<=innerHeight,'apply not reachable');
-            input('Shared').click();input('Local').click();
+            manager();layout();
+            check([...document.querySelectorAll('.pt-w-scope')].map(n=>n.textContent).join(',')==='全局,角色,我的身份,本聊天','scope groups');
+            check(has('管理 Rain')&&has('管理 Identity')&&has('管理 Cloud')&&!has('移出 Rain')&&!has('移出 Cloud'),'automatic binding');
+            check(has('暂停 Shared')&&!has('管理 Local')&&$('.pt-w-footer').hidden,'only active books by default');
+            click('暂停 Shared');click('全部书库');layout();
+            check(has('管理 <b>Safe name</b>')&&!$('.pt-books b'),'book names must be inert');
+            type('.pt-w-search input','loc');check(has('添加 Local')&&!has('管理 Cloud'),'filter');
+            click('添加 Local');click('本聊天');layout();
+            check($('.pt-w-footer').getBoundingClientRect().bottom<=innerHeight&&!$('.pt-w-footer').hidden,'apply reachable');
             await emit('GENERATION_ENDED');await wait(180);
-            check(!input('Shared').checked&&input('Local').checked,'lost selection on panel refresh');
-            click('应用到本对话');
+            check(has('恢复 Shared')&&has('移出 Local'),'lost selection on panel refresh');
+            click('应用到本聊天');
             check(saves===1&&wi.selected_world_info.join()==='Shared','global selection changed');
             const first=await scan();
             check(first.globalLore.length===0&&first.chatLore.at(-1).world==='Local','per-chat override');
@@ -82,14 +99,40 @@ try {
             const second=await scan();
             check(second.globalLore.length===1&&second.chatLore.length===1,'selection leaked to second chat');
             ctx.chatId='First';await emit('CHAT_CHANGED');
-            manager();check(input('Local').checked,'preference lost');
-            click('编辑 Rain');check(opened==='Rain','editor delegation');
-            manager();click('绑定或解绑');check(assigned===true,'binding delegation');
-            manager();click('新建书');check(created===1&&global===1,'creation delegation');
-            manager();input('River').click();busy=true;click('应用到本对话');busy=false;
+            manager();check(has('移出 Local'),'preference lost');
+            click('编辑 Rain');check($('.pt-books').textContent.includes('所有使用它的聊天'),'shared change warning');
+            click('编辑原书');check(opened==='Rain','editor delegation');
+            manager();click('管理绑定');click('本聊天绑定');check(assigned===true,'binding delegation');
+            manager();click('管理绑定');owner=1;click('角色绑定');check(!character,'foreign character edited');
+            owner=0;click('角色绑定');check(character,'character binding');
+            manager();click('管理我的身份');check(persona,'persona binding');
+            manager();click('导入与新建');layout();click('新建空白书');check(created===1&&global===1,'creation delegation');
+            manager();click('导入与新建');click('导入文件');check(pickers===1,'file picker delegation');
+            manager();click('导入与新建');owner=1;click('导入角色卡内置书');check(embedded===undefined,'wrong card imported');
+            owner=0;click('导入角色卡内置书');check(embedded===false,'embedded import delegation');
+            manager();click('导入与新建');click('粘贴 JSON');layout();
+            type('input.pt-w-field','rain.json');type('textarea.pt-w-field','{}');click('确认导入');
+            check(!imported.length&&$('[role=alert]').textContent.includes('同名'),'duplicate name accepted');
+            type('input.pt-w-field','Spring');click('确认导入');check(!imported.length&&$('[role=alert]').textContent.includes('格式'),'invalid import');
+            type('textarea.pt-w-field','{"entries":{"0":{"uid":0}}}');click('确认导入');await until(()=>imported.length===1,'paste missing');
+            check(imported[0][0]==='Spring.json'&&imported[0][1].entries[0].uid===0,'paste payload');
+            manager();click('管理 Rain');click('另存副本');click('创建副本');await until(()=>imported.length===2,'copy missing');
+            check(imported[1][0]==='Rain 副本.json'&&imported[1][1].entries[0].key[0]==='Rain','copy source');
+            manager();click('管理 Rain');click('定位条目');await until(()=>has('Lake'),'entry search missing');
+            type('.pt-w-search input','water');check(has('Lake')&&!has('Weather'),'key filter');click('Lake');
+            check(entry[0]==='Rain'&&entry[1]===1,'entry editor target');
+            manager();click('全部书库');click('添加 River');busy=true;click('应用到本聊天');busy=false;
             check(saves===1,'mid-generation changes must not apply');
-            click('恢复自动');check((await scan()).chatLore.length===1,'automatic mode');
+            click('撤销选择');check(has('添加 River')&&$('.pt-w-footer').hidden,'draft undo');
+            click('添加 River');click('返回');click('放弃这次选择');check(saves===1,'unwanted save');
+            manager();click('管理绑定');click('恢复自动');click('确认恢复自动');check((await scan()).chatLore.length===1,'automatic mode');
             check(!JSON.stringify(report().lore).includes('Cloud'),'diagnostics contain a title');
+            manager();click('暂停 Shared');await emit('WORLDINFO_UPDATED');click('应用到本聊天');check(saves===2,'stale draft applied');
+            const before=wi.loadWorldInfo;let deferred;
+            wi.loadWorldInfo=()=>new Promise(r=>deferred=r);
+            manager();click('编辑 Rain');click('另存副本');click('创建副本');click('返回');deferred({entries:{}});await wait(50);
+            check(imported.length===2,'copy continued after leaving');wi.loadWorldInfo=before;
+            click('返回');click('返回');
 
             // Independent renderers wrap a <pre> in either order.
             const msg=document.createElement('div');msg.className='mes';msg.setAttribute('mesid','0');

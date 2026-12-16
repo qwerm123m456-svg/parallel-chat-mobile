@@ -20,6 +20,8 @@ const required = new Map([
   ['interrupted-stream-811.mjs',30],
   ['late-replay-812.mjs',53],
   ['chat-lore-813.mjs',50],
+  ['lore-manager-814.mjs',47],
+  ['reloaded-readback-814.mjs',67],
 ]);
 const version = JSON.parse(read('manifest.json')).version;
 for (const path of ['index.js','runtime-low-memory.js','chat-lore.js','card-folding.js']) {
