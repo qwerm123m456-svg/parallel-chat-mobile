@@ -1,11 +1,11 @@
-/* 并行对话 0.8.9 — 低内存单页面后台生成（基于 0.6.8-r7）。
+/* 并行对话 0.8.10 — 低内存单页面后台生成（基于 0.6.8-r7）。
  *
  * 不再为每个会话启动第二个酒馆页面（iframe）。切换对话时，只把正在进行的
  * 生成请求留在后台继续接收；切回该对话后，由酒馆原生流程把保存下来的响应
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.8.9';
+const VERSION = '0.8.10';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
@@ -374,9 +374,9 @@ function profileSelection(value) {
     if (!value) return null;
     return JSON.stringify([value.api,value.source,value.preset,value.model,value.proxy?.preset]);
 }
-function sameDeliveryContext(job, reader, profile) {
+function sameDeliveryContext(job, reader, profile, companion) {
     const sent = deliveryContexts.get(job);
-    if (!sent || sent.reader !== reader || profile?.blocked) return false;
+    if (!sent || sent.reader !== reader || sent.companion !== companion || profile?.blocked) return false;
     try { return sent.selection === profileSelection(profile?.prepareSend?.({stage:'request'})); }
     catch { return false; }
 }
@@ -572,7 +572,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     // Some hosts release the send button before streamed-message hooks and the
     // final save finish. The processor is cleared only after those steps return.
     // 流式中途出错时酒馆把处理器标为 isStopped，之后不再清空（直到下一次生成）：不能当作仍在收尾。
-    const nativeStream = () => { try { const p = ctx().streamingProcessor; return p && !(p.isStopped && pressFlag() !== true) ? p : null; } catch { return null; } };
+    const nativeStream = () => { try { const p = ctx().streamingProcessor || nativeCore?.streamingProcessor; return p && !(p.isStopped && pressFlag() !== true) ? p : null; } catch { return null; } };
     const foregroundJob = () => [...jobs.values()].find(job => job.attached && job.key === current().key) || null;
     function ensureSession(info) {
         let session = sessions.get(info.key);
@@ -782,6 +782,11 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         if (job.finishedAt) return;
         if (job.status === 'running') job.status = 'done';
         job.finishedAt = Date.now();
+        if (job.sig?.hostStream) {
+            const owner = deliveryContexts.get(job);
+            log('reader:finish', {s:sid(job.key),task:job.id,attached:!!job.attached,
+                sameInstance:owner?.companion ? owner.companion === host.__twintailPlugin__ : null});
+        }
         log('job:finish', { s: sid(job.key), task:job.id, status: job.status, http: job.head?.status ?? null, bytes: job.bytes, attached: job.attached, error: error ? String(error.name || 'Error') : null });
         const front = job.front; job.front = null;
         if (front) { try { error ? front.error(error) : front.close(); } catch { /* 原生端已取消读取 */ } }
@@ -858,7 +863,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             const abortError = () => new host.DOMException('The operation was aborted.', 'AbortError');
             const retire = () => {
                 signal?.removeEventListener('abort', onAbort);
-                if (job.retireConsumer === retire) job.retireConsumer = null;
+                if (job.retireConsumer === retire) { job.retireConsumer = null; job.detachConsumer = null; }
                 if (!settled) { settled = true; reject(abortError()); }
             };
             const onAbort = () => {
@@ -897,6 +902,13 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 else if (userStop) { later(() => { if (jobs.get(job.id) === job && !job.retireConsumer && job.status !== 'running' && !job.keepPartial) drop(job); }, 0); }
             };
             job.retireConsumer = retire;
+            // Release only this UI reader. The caller's stop button still has
+            // its original signal. The request and all its transforms keep theirs.
+            job.detachConsumer = () => {
+                if (!job.detaching || job.retireConsumer !== retire || job.status !== 'running') return false;
+                onAbort();
+                return true;
+            };
             if (signal?.aborted) { onAbort(); return; }
             signal?.addEventListener('abort', onAbort);
             const deliver = () => {
@@ -921,6 +933,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     function intercept(arm, input, init) {
         const signal = init?.signal || (typeof input === 'object' ? input.signal : null);
         const sig = signature(input, init);
+        const dispatch = arm.reader || nativeFetch;
+        if (arm.processor) sig.hostStream = true;
         log(arm.replay ? 'fetch:replay' : 'fetch:track', { src: sig.src, stream: sig.stream, builtMs: building ? Date.now() - building.since : null });
         building = null;
         if (arm.replay) return replay(arm.replay, sig, signal);
@@ -931,13 +945,12 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const info = arm.gen.info;
         if (current().key !== info.key) throw new Error('生成请求所属聊天已改变，已阻止发送');
         const session = ensureSession(info);
-        if (!session) return nativeFetch.call(host, input, init);
+        if (!session) return dispatch.call(host, input, init);
         if (session.job) throw new Error('该会话仍有未确认的生成任务，未发出重复请求');
-        // Detach calls stopGeneration(), which destroys the only reader capable
-        // of handling this format. Leave its signal, stream and outcome with the
-        // original caller. A chat switch will wait for this generation to end.
+        // If we could only see an inner transport, its bytes are not the
+        // public result of the original reader. Never decode its tool data here.
         const reader = host.fetch;
-        if (sig.stream && sig.nativeOutput && reader !== parallelFetch) {
+        if (!arm.reader && sig.stream && sig.nativeOutput && reader !== parallelFetch) {
             arm.gen.nativeOutput = true;
             log('fetch:native-output', {s:sid(info.key), type:arm.gen.type});
             return nativeFetch.call(host, input, init);
@@ -945,14 +958,15 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const job = { id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, key: info.key, avatar: info.avatar, name: info.name, chatId: info.chatId,
             type: arm.gen.type, cont: arm.gen.cont, sig, status: 'running', chunks: [], bytes: 0, head: null, attached: true, detaching: false, front: null,
             ac: new AbortController(), baseLength: ctx().chat.length, created: false, startedAt: Date.now() };
-        deliveryContexts.set(job, {reader, outer:reader !== parallelFetch, selection});
+        deliveryContexts.set(job, {reader, outer:!!arm.processor || reader !== parallelFetch, selection,
+            processor:arm.processor, companion:host.__twintailPlugin__});
         if (job.type === 'regenerate') job.regenOld = arm.gen.regenOld || null;
         // 滑动生成：此刻 swipe_id 指向即将生成的那一格。
         if (job.type === 'swipe') job.swipeIndex = Number(ctx().chat[job.baseLength - 1]?.swipe_id) || 0;
         jobs.set(job.id, job); session.job = job; session.unread = false; arm.gen.jobId = job.id;
-        log('job:created', {s:sid(job.key), task:job.id, type:job.type});
+        log('job:created', {s:sid(job.key), task:job.id, type:job.type, hostStream:!!sig.hostStream});
         let request;
-        try { request = nativeFetch.call(host, input, { ...(init || {}), signal: job.ac.signal }); }
+        try { request = dispatch.call(host, input, { ...(init || {}), signal: job.ac.signal }); }
         catch (error) { drop(job); throw error; }
         pump(job, request); queueRender();
         return serve(job, signal, () => buildResponse(job));
@@ -964,9 +978,11 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         const session = sessions.get(job.key); if (session) session.unread = false;
         queueRender();
         const same = job.sig.path === sig.path && job.sig.src === sig.src && job.sig.stream === sig.stream
+            && !!job.sig.hostStream === !!sig.hostStream
             && job.sig.model === sig.model && !!job.sig.nativeOutput === !!sig.nativeOutput
-            && sameDeliveryContext(job, host.fetch, profile);
+            && sameDeliveryContext(job, host.fetch, profile, host.__twintailPlugin__);
         if (same) {
+            if (sig.hostStream) deliveryContexts.get(job).processor = nativeStream();
             if (gen?.jobId === job.id && gen.info.key === job.key) stoppedReplayEvidence.set(job, {generation:gen, startedAt:Date.now(), ended:false, message:null, index:-1});
             return serve(job, signal, () => buildResponse(job));
         }
@@ -978,6 +994,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     function releaseReplay() {
         const arm = replayArm; replayArm = null;
         if (!arm) return;
+        if (armed?.replay === arm.job) clearArm();
         host.clearInterval(arm.watch);
         if (arm.draft) {
             const input = doc.getElementById('send_textarea');
@@ -1114,28 +1131,89 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             } catch { /* 只是为了提前隐藏原文，失败无妨 */ }
         }
         const arm = armed;
-        if (arm && !disposed) {
-            let match = false;
-            try {
-                const url = typeof input === 'string' ? input : input?.url || String(input);
-                const method = String(init?.method || input?.method || 'GET').toUpperCase();
-                match = Date.now() < arm.until && method === 'POST' && GEN_URL.test(new URL(url, host.location.href).pathname);
-            } catch { /* 无法识别的请求原样放行 */ }
-            if (match) { armed = null; return intercept(arm, input, init); }
+        if (arm && !arm.restore && matchesGeneration(arm,input,init)) {
+            // The host may have loaded its reader before this extension.
+            if (host.fetch === parallelFetch && (nativeFetch.__twintailFetchWrapper__ || host.__twintailPlugin__)) {
+                const processor = nativeStream();
+                if (processor && processor.abortController?.signal === (init?.signal || input?.signal)
+                    && gen === arm.generation && current().key === gen.info.key) arm.processor = processor;
+            }
+            clearArm();
+            return intercept(arm, input, init);
         }
         return nativeFetch.apply(host, arguments);
+    }
+    function matchesGeneration(arm,input,init) {
+        if (disposed || armed !== arm || Date.now() >= arm.until) return false;
+        try {
+            const url = new URL(typeof input === 'string' ? input : input?.url || String(input), host.location.href);
+            return url.origin === host.location.origin && GEN_URL.test(url.pathname)
+                && String(init?.method || input?.method || 'GET').toUpperCase() === 'POST';
+        } catch { return false; }
+    }
+    function clearArm() {
+        const old = armed;
+        armed = null;
+        old?.restore?.();
+    }
+    // Extensions may have installed their public reader after Parallel loaded.
+    // For the next *owned* streaming request only, sample at the host-facing
+    // boundary. Restore first, then call the unchanged reader exactly once. Its
+    // inner call sees no arm. A cached replay never calls the reader again.
+    function bindHostReader(arm) {
+        const reader = host.fetch;
+        const descriptor = Object.getOwnPropertyDescriptor(host,'fetch');
+        if (typeof reader !== 'function' || reader === parallelFetch
+            || !(host.__twintailPlugin__ || reader.__twintailFetchWrapper__)) return;
+        if (descriptor?.get || descriptor?.set || descriptor?.writable === false) {
+            log('reader:protected-accessor');
+            return;
+        }
+        let timeout;
+        const restore = () => {
+            if (timeout !== undefined) cancelLater(timeout);
+            if (host.fetch === once) host.fetch = reader;
+        };
+        function once(input,init) {
+            if (!matchesGeneration(arm,input,init)) return reader.apply(this, arguments);
+            const processor = nativeStream();
+            const signal = init?.signal || input?.signal;
+            const owned = processor && signal && signal === processor.abortController?.signal
+                && !signal.aborted && arm.generation === gen && gen?.info.key === current().key;
+            if (!owned) {
+                log('reader:unmatched', {processor:!!processor, signal:!!signal, replay:!!arm.replay});
+                // Quiet/extension requests and foreign signals have no claim on
+                // a pending foreground slot. Fail closed on a replay mismatch.
+                if (arm.replay && arm.generation === gen) {
+                    clearArm(); releaseReplay();
+                    arm.replay.mismatch = true; persist(); queueRender();
+                    throw new Error('接回请求的原生读流身份不符，已保留任务，未发出新请求');
+                }
+                return reader.apply(this, arguments);
+            }
+            clearArm();
+            arm.reader = reader; arm.processor = processor;
+            return intercept(arm,input,init);
+        }
+        try {
+            host.fetch = once;
+            if (host.fetch !== once) return;
+            arm.restore = restore;
+            timeout = later(() => { if (armed === arm) clearArm(); }, Math.max(0,arm.until-Date.now()));
+        } catch { if (host.fetch===once) restore(); }
     }
     let fetchHooked = true;
     try {
         host.fetch = parallelFetch;
         if (host.fetch !== parallelFetch) Object.defineProperty(host, 'fetch', { value: parallelFetch, configurable: true, writable: true });
     } catch (error) { fetchHooked = false; console.warn('[并行对话] 无法接管 fetch，后台生成不可用', error); }
-    teardown.push(() => { if (host.fetch === parallelFetch) host.fetch = nativeFetch; });
+    teardown.push(() => { clearArm(); if (host.fetch === parallelFetch) host.fetch = nativeFetch; });
 
     on(events.GENERATION_STARTED, (type, _options, dryRun) => {
         if (dryRun) { dryActiveUntil = Date.now() + 5000; return; }
         lastGenStart = Date.now();
         if (type === 'quiet') { quietPending++; return; }
+        clearArm();
         deferredSwitch = null;
         quietPending = 0;
         const info = current(), chat = ctx().chat, last = chat[chat.length - 1];
@@ -1158,9 +1236,23 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     function armNext(ms) {
         if (!isOn()) return;
         if (!gen) return;
+        clearArm();
         if (replayArm && replayArm.job.key === gen.info.key) armed = { replay: replayArm.job, until: Date.now() + ms };
         else if (gen.info.key && TYPES.includes(gen.type)) armed = { gen, until: Date.now() + ms };
+        if (armed) {
+            armed.generation = gen;
+            if (!events.CHAT_COMPLETION_SETTINGS_READY || ctx().mainApi !== 'openai') bindHostReader(armed);
+        }
     }
+    // TauriTavern creates the processor after GENERATE_AFTER_DATA. Bind as
+    // late as possible on its chat-completions path, before the native fetch.
+    on(events.CHAT_COMPLETION_SETTINGS_READY, data => {
+        const arm = armed;
+        if (!isOn() || !arm || arm.restore || arm.generation !== gen || !nativeStream()
+            || data?.stream !== true || current().key !== gen.info.key) return;
+        arm.until = Date.now() + 8000;
+        bindHostReader(arm);
+    });
     on(events.CHARACTER_MESSAGE_RENDERED, index => {
         const job = sessions.get(current().key)?.job, message = ctx().chat[Number(index)];
         if (job && job.attached && gen?.jobId === job.id && gen.info.key === job.key && !job.detaching && !job.pendingDetach && job.status !== 'running' && !jobError(job) && nativeReplyCandidate(job, ctx().chat, Number(index))) renderObserved.set(message, job.id);
@@ -1175,7 +1267,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     });
     const generationOver = () => { later(() => { settle(); queueRender(); }, 150); };
     on(events.GENERATION_ENDED, () => {
-        building = null; if (armed?.gen === gen) armed = null; log('gen:ended'); generationOver(); runDeferredSwitch();
+        building = null; if (armed?.generation === gen) clearArm(); log('gen:ended'); generationOver(); runDeferredSwitch();
         const finished = gen;
         const owner = sessions.get(current().key)?.job;
         if (owner && owner.attached && !owner.detaching && !owner.pendingDetach && finished?.jobId === owner.id && finished.info.key === owner.key) { owner.nativeEnded = true; log('native:ended', {s:sid(owner.key), phase:taskPhase(owner)}); }
@@ -1190,7 +1282,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             if (finished.info.key && finished.info.key === curKey) { fgFinishedKey = curKey; queueRender(); }
         }, 300);
     });
-    on(events.GENERATION_STOPPED, () => { if (armed?.gen === gen) armed = null; building = null; lastStoppedAt = Date.now(); fgFinishedKey = null; log('gen:stopped', {s:sid(current().key), task:gen?.jobId || null, detaching:!!sessions.get(current().key)?.job?.detaching, switching}); generationOver(); runDeferredSwitch(); });
+    on(events.GENERATION_STOPPED, () => { if (armed?.generation === gen) clearArm(); building = null; lastStoppedAt = Date.now(); fgFinishedKey = null; log('gen:stopped', {s:sid(current().key), task:gen?.jobId || null, detaching:!!sessions.get(current().key)?.job?.detaching, switching}); generationOver(); runDeferredSwitch(); });
     function runDeferredSwitch() {
         const request = deferredSwitch;
         if (!request || request.waiting || disposed) return;
@@ -1208,7 +1300,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             void openSession(request.target);
         });
     }
-    on(events.CHAT_CHANGED, () => { chatSeenAt = Date.now(); fgFinishedKey = null; gen = null; deferredSwitch = null; armed = null; building = null; syncCurrent(); log('chat:changed', { s: sid(curKey) }); if (isOn()) restoreReading(curKey);
+    on(events.CHAT_CHANGED, () => { chatSeenAt = Date.now(); fgFinishedKey = null; gen = null; deferredSwitch = null; clearArm(); building = null; syncCurrent(); log('chat:changed', { s: sid(curKey) }); if (isOn()) restoreReading(curKey);
         const waiting = sessions.get(curKey)?.job;
         if (waiting?.bgWritten && Number.isInteger(waiting.bgIndex)) hidePending(waiting.bgIndex); else showPending();
         updateHandoff(); queueRender(); scheduleReattach(50); later(pumpBgWrites, 400);
@@ -1251,15 +1343,27 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     }
     async function detach(job) {
         if (!job.attached || job.detaching) return false;
-        job.detaching = true; job.nativeEnded = false; job.nativeSaveConfirmed = false; job.nativeSaveObserved = false;
         const processor = nativeStream();
+        const scoped = job.sig?.hostStream && !job.pendingDetach;
+        if (scoped && (!processor || deliveryContexts.get(job)?.processor !== processor ||
+            !job.detachConsumer || job.status !== 'running' || !stillOwnsTask(sessions,current().key,job))) {
+            log('detach:reader-unavailable',{s:sid(job.key),task:job.id});
+            notify('原生读流正在收尾或已变化，未停止其他任务，请稍后再切换。');
+            return false;
+        }
+        job.detaching = true; job.nativeEnded = false; job.nativeSaveConfirmed = false; job.nativeSaveObserved = false;
         let completed = false;
         log('detach:start', { s: sid(job.key), task:job.id, type: job.type, bytes: job.bytes });
         let ended = false;
         const onEnded = () => { ended = true; };
         emitter.on(events.GENERATION_ENDED, onEnded);
         try {
-            ctx().stopGeneration();
+            if (scoped) {
+                // stopGeneration broadcasts GENERATION_STOPPED to every active
+                // plugin run. Detaching is strictly local to this UI response.
+                if (!job.detachConsumer()) throw new Error('读流所属任务已改变');
+                log('detach:reader-only',{s:sid(job.key),task:job.id});
+            } else if (!job.sig?.hostStream) ctx().stopGeneration();
             await waitFor(() => ended || (pressFlag() === false && !domGenerating()), 1200);
             if (disposed) return false;
             const idle = await waitFor(() => !isGenerating() && !isSwiping() && (!processor || nativeStream() !== processor) && nativeSaving?.() !== true, 8000);
@@ -1297,6 +1401,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             // If native finalization timed out, retain ownership of this chat.
             // A later attempt must mark the partial reply before replaying it.
             job.retireConsumer?.();
+            const delivery = deliveryContexts.get(job);
+            if (delivery) delivery.processor = null;
             job.pendingDetach = !completed;
             job.attached = !completed; job.detaching = false; job.front = null; job.onHead = null; job.onFail = null;
         }
@@ -1330,7 +1436,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             log('parallel:off');
             for (const job of [...jobs.values()]) if (job.bgWritten) jobs.delete(job.id);
             persist();
-            sessions.clear(); drafts.clear(); readings.clear(); armed = null; deferredSwitch = null;
+            sessions.clear(); drafts.clear(); readings.clear(); clearArm(); deferredSwitch = null;
             notify('已退出并行，现在是普通聊天。');
         }
         host.dispatchEvent(new host.CustomEvent('pt-parallel-enabled', { detail: isOn() }));
@@ -1395,9 +1501,11 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             let ready = true;
             if (!quick) { try { await profile?.activate?.(); } catch { ready = false; } }
             if (disposed || current().key !== job.key || isGenerating() || session.job !== job || job.attached) return;
-            if (!ready || !sameDeliveryContext(job, host.fetch, profile)) {
+            if (!ready || !sameDeliveryContext(job, host.fetch, profile, host.__twintailPlugin__)) {
                 if (!job.contextPending) {
-                    log('reattach:context-pending', {s:sid(job.key),task:job.id});
+                    const sent = deliveryContexts.get(job);
+                    log('reattach:context-pending', {s:sid(job.key),task:job.id,
+                        sameInstance:sent?.companion === host.__twintailPlugin__, sameReader:sent?.reader === host.fetch});
                     notify('原预设或处理流程未恢复，已保留任务。恢复后请重新打开该会话。');
                 }
                 job.contextPending = true;
@@ -1819,7 +1927,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             }
             if (isGenerating() || foregroundJob()?.pendingDetach) {
                 const job = foregroundJob();
-                if ((!job || job.nativeReadbackOnly) && !ctx().groupId) {
+                if ((!job || job.nativeReadbackOnly || (job.sig?.hostStream && job.status !== 'running')) && !ctx().groupId) {
                     // 这次生成转不进后台（卡满、该卡已有未处理回复或不支持的接口）：
                     // 先记下目标，等生成结束后自动切过去，而不是直接拒绝。
                     log('switch:deferred', {...genState(), nativeOutput:!!gen?.nativeOutput});
@@ -2146,6 +2254,16 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     }
     function stopSession(session) {
         const job = session.job;
+        // A stop explicitly requested on one panel card belongs to that
+        // task alone, even if another extension has a global stop listener.
+        if (job?.sig?.hostStream && job.attached && job.status === 'running' && !job.detaching
+            && !job.pendingDetach && session.key === current().key) {
+            const processor = nativeStream();
+            if (processor && deliveryContexts.get(job)?.processor === processor) {
+                processor.abortController.abort();
+            } else notify('当前读流已变化，未停止其他会话。');
+            return;
+        }
         if (session.key === current().key && (!job || (job.attached && !job.pendingDetach))) { try { ctx().stopGeneration(); } catch (error) { notify(`停止失败：${shortError(error)}`); } return; }
         if (job?.status === 'running') {
             if (!job.head) { job.status = 'stopped'; job.failure = new Error('用户停止生成'); job.finishedAt = Date.now(); try { job.ac.abort(); } catch {} persist(); queueRender(); notify('已停止，这次回复还没有收到内容。'); return; }
@@ -2755,7 +2873,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         // 否则插件会一直以为还停在上一份聊天。
         if (isOn() && !switching && !reattachBusy && current().key !== curKey) {
             log('chat:drift', { from: sid(curKey) });
-            fgFinishedKey = null; gen = null; armed = null; building = null;
+            fgFinishedKey = null; gen = null; clearArm(); building = null;
             chatSeenAt = Date.now();
             syncCurrent(); showPending(); updateHandoff(); queueRender(); scheduleReattach(50);
         }
