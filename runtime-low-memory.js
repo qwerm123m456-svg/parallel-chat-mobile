@@ -1,11 +1,11 @@
-/* 并行对话 0.8.10 — 低内存单页面后台生成（基于 0.6.8-r7）。
+/* 并行对话 0.8.11 — 低内存单页面后台生成（基于 0.6.8-r7）。
  *
  * 不再为每个会话启动第二个酒馆页面（iframe）。切换对话时，只把正在进行的
  * 生成请求留在后台继续接收；切回该对话后，由酒馆原生流程把保存下来的响应
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.8.10';
+const VERSION = '0.8.11';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
@@ -40,6 +40,8 @@ function pick(data, out) {
 function responseFailure(body) {
     const inspect = data => {
         if (!data || typeof data !== 'object') return null;
+        // A host error can arrive after many valid deltas, even with HTTP 200.
+        if (typeof data.id === 'string' && data.id.startsWith('tauritavern-error')) return '宿主返回 API 错误';
         if (data.error || data.type === 'error' || data.type === 'response.failed' || data.status === 'failed') return '接口返回错误';
         if (data.type === 'response.incomplete' || data.status === 'incomplete' || data.response?.status === 'incomplete') return '接口返回未完成状态';
         if (data.promptFeedback?.blockReason || (Array.isArray(data.choices) && data.choices.some(c => c?.finish_reason === 'content_filter' || c?.delta?.refusal || c?.message?.refusal)) || (Array.isArray(data.candidates) && data.candidates.some(c => ['SAFETY','PROHIBITED_CONTENT','BLOCKLIST','SPII','RECITATION'].includes(c?.finishReason))) || /refusal/.test(String(data.type || ''))) return '接口返回拒绝或过滤状态';
@@ -83,7 +85,7 @@ function inspectCompletionEvidence(body) {
     const inspect = data => {
         if (!data || typeof data !== 'object' || Array.isArray(data)) return;
         out.frames++;
-        if (data.error || data.type === 'error' || data.type === 'response.failed' || data.status === 'failed' || data.type === 'response.incomplete' || data.status === 'incomplete') hasError = true;
+        if (data.error || data.type === 'error' || data.type === 'response.failed' || data.status === 'failed' || data.type === 'response.incomplete' || data.status === 'incomplete' || (typeof data.id === 'string' && data.id.startsWith('tauritavern-error'))) hasError = true;
         if (data.promptFeedback?.blockReason || /refusal/.test(String(data.type || ''))) hasRefusal = true;
         let tools = false;
         for (const choice of Array.isArray(data.choices) ? data.choices : []) {
@@ -133,6 +135,18 @@ function stableSwipeState(message, required = false) {
     }
     return swipes[index] === message.mes;
 }
+function nativeMessageError(text) {
+    // A reader may normalize away the frame id. Keep the status generic:
+    // the native message can contain the provider address and other private details.
+    if (typeof text !== 'string' || !/^\s*\[API\s*错误\]/.test(text)) return null;
+    return /^\s*\[API\s*错误\]\s*响应读取中断/.test(text) ? '响应读取中断' : '宿主返回 API 错误';
+}
+function progressWait(job, now = Date.now()) {
+    if (job?.status !== 'running' || !job.sig?.stream || !job.startedAt) return null;
+    const seconds = Math.floor((now - (job.lastContentAt || job.startedAt)) / 1000);
+    if (seconds < 30) return null;
+    return job.lastContentAt ? `已 ${seconds} 秒没有新增正文或思考 · 仍在等待` : `等待首段内容已 ${seconds} 秒`;
+}
 function receiptIndex(job, chat) {
     if (!job || !Array.isArray(chat) || !job.id) return -1;
     const matches = [];
@@ -143,11 +157,12 @@ function receiptIndex(job, chat) {
         if (m.extra?.pt_bg && m.extra.pt_bg !== job.id) continue;
         matches.push(i);
     }
-    return matches.length === 1 && matches[0] === chat.length - 1 ? matches[0] : -1;
+    return matches.length === 1 && matches[0] === chat.length - 1 && !nativeMessageError(chat[matches[0]].mes) ? matches[0] : -1;
 }
 function nativeReplyCandidate(job, chat, index) {
     if (!job || !Array.isArray(chat) || !Number.isInteger(index) || index !== chat.length - 1) return false;
     const m = chat[index];
+    if (nativeMessageError(m?.mes)) return false;
     if (!m || m.is_user || m.is_system || !stableSwipeState(m, job.type === 'swipe') || (m.extra?.pt_job && m.extra.pt_job !== job.id) || m.extra?.pt_bg) return false;
     if (job.type === 'normal' || job.type === 'regenerate') {
         if (chat.length !== job.baseLength + 1) return false;
@@ -200,6 +215,7 @@ function taskDisplayOutcome(job, error) {
     if (job.status === 'stopped') return { state: 'idle', code: 'stopped', label: '已主动停止 · 可查看任务记录' };
     if (error) {
         const reason = String(error).slice(0, 160);
+        if (reason === '响应读取中断') return {state:'error', code:'response_interrupted', label:'响应读取中断 · 未收到完整回复'};
         if (job.protocolEvidence?.toolOnlyTerminal && ['未收到正文','接口没有返回内容'].includes(reason)) return { state: 'error', code: 'tool_call_no_text', label: '接口以工具调用结束 · 未返回正文（未执行工具）' };
         const uncertain = isUnconfirmedResponse(reason);
         const label = uncertain ? '响应待确认：' + reason : '请求异常：' + reason;
@@ -224,7 +240,7 @@ function archiveDiagnosticRecord(job, error, now) {
     const code = taskDisplayOutcome(job, error)?.code || 'unknown';
     const reason = isUnconfirmedResponse(error) ? 'response_unconfirmed'
         : job.status === 'stopped' ? 'stopped'
-        : job.truncated ? 'transport_incomplete'
+        : job.truncated || error === '响应读取中断' ? 'transport_incomplete'
         : http >= 400 ? 'http_error'
         : error === '接口返回拒绝或过滤状态' ? 'provider_refusal'
         : error === '接口返回未完成状态' ? 'provider_incomplete'
@@ -325,6 +341,7 @@ function stoppedReplaySnapshotMatches(message, expected) {
 function confirmedReplyIndex(job, chat, text) {
     if (!job || job.status !== 'done' || job.truncated || !text || !Array.isArray(chat)) return -1;
     const index = chat.length - 1, m = chat[index];
+    if (nativeMessageError(m?.mes) || nativeMessageError(text)) return -1;
     if (!m || m.is_user || m.is_system || !stableSwipeState(m, job.type === 'swipe') || m.extra?.pt_bg || (m.extra?.pt_job && m.extra.pt_job !== job.id)) return -1;
     if (!Number.isInteger(job.baseLength) || !Number.isFinite(job.startedAt) || job.startedAt <= 0) return -1;
     const finished = chatTimestamp(m.gen_finished), started = chatTimestamp(m.gen_started);
@@ -656,6 +673,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             try { pick(JSON.parse(payload), state.out); } catch { /* incomplete/malformed event */ }
         };
         while (state.index < job.chunks.length) {
+            const before = state.out.text.length + state.out.reasoning.length;
             state.pending += state.decoder.decode(job.chunks[state.index++], { stream: true });
             // 按偏移扫描，最后只切一次，避免大块数据时反复复制字符串造成卡顿。
             let start = 0, end;
@@ -664,6 +682,11 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
                 start = end + 1;
             }
             if (start) state.pending = state.pending.slice(start);
+            // SSE comments and keepalives count as bytes, not visible progress.
+            // Use arrival time even if the panel is opened long after this chunk.
+            if (state.out.text.length + state.out.reasoning.length > before) {
+                job.lastContentAt = job.arrivals?.[state.index - 1] || job.lastDataAt || job.startedAt;
+            }
         }
         if (job.status !== 'running' && !state.flushed) {
             state.pending += state.decoder.decode(); consume(state.pending); state.pending = ''; state.flushed = true;
@@ -690,14 +713,15 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             job.protocolEvidence = inspectCompletionEvidence(body);
             text = responseFailure(body);
             if (!text && job.sig?.stream && knownStreamIncomplete(body)) text = '已知流式协议未收到结束信号';
-            // TauriTavern 把上游错误包装成一条正文为“[API 错误]…”的普通回复，用它特有的 id 识别。
-            if (/"id"\s*:\s*"tauritavern-error/.test(body.slice(0, 600))) {
-                text = String(parsed(job).text || '').replace(/^\s*\[[^\]]*\]\s*/, '').slice(0, 160) || '接口返回了错误';
-            } else if (/^\s*\{/.test(body)) {
+            if (/^\s*\{/.test(body)) {
                 let data; try { data = JSON.parse(body); } catch { /* host may store multiple JSON lines */ }
                 if (data?.error) text = String(data.error?.message || data.message || data.response || (typeof data.error === 'string' ? data.error : '') || '接口返回了错误').slice(0, 160);
             }
-            if (!text) { const got = parsed(job); if (!got.text) text = got.reasoning ? '未收到正文' : '接口没有返回内容'; }
+            if (!text || text === '宿主返回 API 错误' || text === '已知流式协议未收到结束信号') {
+                const got = parsed(job);
+                text = nativeMessageError(got.text) || text;
+                if (!text && !got.text) text = got.reasoning ? '未收到正文' : '接口没有返回内容';
+            }
         } catch { text = '响应解析失败，无法确认完整回复'; }
         job.errorChecked = job.bytes; job.errorText = text;
         return text;
@@ -825,6 +849,8 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             const add = value => {
                 if (!value?.byteLength || job.status !== 'running') return;
                 if (!job.bytes) log('transport:first-data', {s:sid(job.key), task:job.id, attached:!!job.attached});
+                job.lastDataAt = Date.now();
+                (job.arrivals ||= []).push(job.lastDataAt);
                 job.chunks.push(value); job.bytes += value.byteLength;
                 if (job.front) { try { job.front.enqueue(value.slice()); } catch { job.front = null; } }
             };
@@ -2688,6 +2714,11 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         if (job?.status === 'running') {
             if (!detail) return { state: 'busy', busy: true, label: '' };
             if (job.contextPending) return { state:'busy', busy:true, label:'后台接收中 · 等待原预设和处理流程' };
+            if (job.sig?.stream && Date.now() - job.startedAt >= 30000) {
+                parsed(job);
+                const waiting = progressWait(job);
+                if (waiting) return { state:'busy', busy:true, label:waiting };
+            }
             if (here && job.attached && !job.detaching && !job.pendingDetach) return { state: 'busy', busy: true, label: '正在回复…' };
             const got = parsed(job);
             if (!got.text && !got.reasoning && job.head && wholeBody(job)) return { state: 'busy', busy: true, label: job.bytes ? `后台生成中 · 非流式·已接收 ${Math.max(1, Math.round(job.bytes / 1024))} KB` : '后台生成中 · 非流式·接收中' };

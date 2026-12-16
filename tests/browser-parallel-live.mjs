@@ -7,7 +7,7 @@ const {chromium}=createRequire(import.meta.url)('playwright');
 const src=readFileSync(new URL('../runtime-low-memory.js',import.meta.url),'utf8');
 const browser=await chromium.launch({headless:true,channel:process.argv[2]||undefined});
 try {
-    for(const mode of ['before-headers','mid-stream','late-reader','changed-preset','tool-only','stop-card','replaced-instance','swipe']){
+    for(const mode of ['before-headers','mid-stream','late-reader','changed-preset','tool-only','stop-card','replaced-instance','swipe','interrupted']){
         const page=await browser.newPage({offline:true,serviceWorkers:'block',viewport:{width:390,height:800}});
         const errors=[];
         page.on('pageerror',e=>errors.push(e.message));
@@ -76,6 +76,14 @@ try {
                 const transform=new TransformStream({transform(bytes,ctrl){
                     const chunk=new TextDecoder().decode(bytes);
                     const finish=chunk==='end', tools=mode==='tool-only'&&id===0;
+                    if(mode==='interrupted' && id===0){
+                        const frame=finish
+                            ? {id:'normalized',choices:[{delta:{content:'[API 错误]\n响应读取中断：连接断开'},finish_reason:'stop'}]}
+                            : {id:'normalized',choices:[{delta:{reasoning_content:'Clouds over water.'},finish_reason:null}]};
+                        const data='data: '+JSON.stringify(frame)+'\n\n';
+                        ctrl.enqueue(encoder.encode(finish?data+'data: [DONE]\n\n':data.repeat(40)+': keepalive\n\n'.repeat(20)));
+                        return;
+                    }
                     const delta=tools?{tool_calls:[{function:{name:'weather',arguments:'{}'}}]}:finish?{}:{content:preset+chunk};
                     const f={choices:[{delta,finish_reason:finish?(tools?'tool_calls':'stop'):null}]};
                     ctrl.enqueue(encoder.encode('data: '+JSON.stringify(f)+'\n\n'+(finish?'data: [DONE]\n\n':'')));
@@ -176,11 +184,12 @@ try {
                 presets[0]='a';await select(0);
             }
             if(mode==='tool-only')check(!saved[0]&&details()[0].job?.displayCode==='tool_call_no_text','tool classified as text');
+            else if(mode==='interrupted')check(!saved[0]&&details()[0].job?.displayCode==='response_interrupted','interruption written as text');
             else await until(()=>!details()[0].job,'A readback missing');
             await select(1);await until(()=>!details()[1].job,'B readback missing');
             await select(2);await until(()=>!details()[2].job,'C readback missing');
             for(let n=0;n<3;n++){
-                if(mode==='tool-only'&&!n)continue;
+                if((mode==='tool-only'||mode==='interrupted')&&!n)continue;
                 const expected=(mode==='mid-stream'&&n===0?'a1':'')+presets[n]+'2';
                 check(saved[n]?.[1].mes===expected&&saved[n].length===2,'mismatched message or duplicate');
                 if(swipe){
