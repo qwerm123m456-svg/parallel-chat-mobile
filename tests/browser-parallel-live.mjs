@@ -5,6 +5,8 @@ import {createRequire} from 'node:module';
 import assert from 'node:assert/strict';
 const {chromium}=createRequire(import.meta.url)('playwright');
 const src=readFileSync(new URL('../runtime-low-memory.js',import.meta.url),'utf8');
+const lore=readFileSync(new URL('../chat-lore.js',import.meta.url),'utf8');
+const cards=readFileSync(new URL('../card-folding.js',import.meta.url),'utf8');
 const browser=await chromium.launch({headless:true,channel:process.argv[2]||undefined});
 try {
     for(const mode of ['before-headers','mid-stream','late-reader','changed-preset','tool-only','stop-card','replaced-instance','swipe','interrupted','late-swipe','reset']){
@@ -13,8 +15,10 @@ try {
         page.on('pageerror',e=>errors.push(e.message));
         await page.route('https://test.invalid/',r=>r.fulfill({contentType:'text/html',body:'<div id="chat"></div><textarea id="send_textarea"></textarea>'}));
         await page.goto('https://test.invalid/');
-        const result=await page.evaluate(async ({src,mode})=>{
+        const result=await page.evaluate(async ({src,lore,cards,mode})=>{
             const {start}=await import(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));
+            const {installChatLore}=await import(URL.createObjectURL(new Blob([lore],{type:'text/javascript'})));
+            const {installCardFolding}=await import(URL.createObjectURL(new Blob([cards],{type:'text/javascript'})));
             const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
             const check=(ok,label)=>{if(!ok)throw Error(label+' ['+mode+']');};
             async function until(test,label){
@@ -28,6 +32,7 @@ try {
             if(swipe)for(const chat of chats)chat.push({mes:'Old',is_user:false,extra:{},swipe_id:0,
                 swipes:['Old'],swipe_info:[{extra:{test:true}}]});
             const events={}, listeners={}, calls=[], views=[], writes=[], saved=[], turns=[];
+            events.WORLDINFO_ENTRIES_LOADED='scan';
             for(const name of ['GENERATION_STARTED','GENERATE_AFTER_DATA','GENERATION_STOPPED','GENERATION_ENDED','CHARACTER_MESSAGE_RENDERED','CHAT_CHANGED','CHAT_COMPLETION_SETTINGS_READY'])events[name]=name;
             const emit=(name,...args)=>[...listeners[name]||[]].forEach(handler=>handler(...args));
             let busy=false,stops=0,processor=null,adapterCalls=0,unrelated=0,aborts=0;
@@ -64,7 +69,12 @@ try {
                     stream.finish=()=>{stream.chunk('end');stream.remote.close();};
                 });
             };
-            const runtime=start({settings:{parallelEnabled:true,completionAlert:false},nativeBusy:()=>busy,nativeSaving:()=>false,save:()=>{},
+            const books=['cloud','river','lake'];
+            const worldInfo={selected_world_info:['shared'],world_names:['shared',...books],
+                loadWorldInfo:async()=>({entries:{1:{uid:1,key:['weather']}}})};
+            const chatLoreSelections=Object.fromEntries(chars.map((ch,id)=>[ch.avatar+'\n'+ch.chat,{extra:[books[id]],muted:id===1?['shared']:[]}]));
+            const runtime=start({settings:{parallelEnabled:true,completionAlert:false,chatLoreSelections},nativeBusy:()=>busy,nativeSaving:()=>false,save:()=>{},
+                worldInfo,installChatLore,installCardFolding,
                 installProfiles:()=>({activate:async()=>{},prepareSend:()=>({api:'demo',source:'local',model:'fixture',preset:presets[c.characterId]})})});
             const inner=window.fetch;
             // Stand-in for a public response reader. It transforms ordinary data
@@ -97,6 +107,10 @@ try {
                 turns.push(turn);busy=true;
                 if(swipe)c.chat[1].swipe_id=1;
                 emit('GENERATION_STARTED',swipe?'swipe':'normal');
+                const scan={globalLore:[{world:'shared'}],chatLore:[],personaLore:[],characterLore:[]};
+                for(const hook of listeners.scan)await hook(scan);
+                check(scan.chatLore.length===1&&scan.chatLore[0].world===books[id],'wrong book during generation or replay');
+                check(scan.globalLore.length===(id===1?0:1)&&worldInfo.selected_world_info.join()==='shared','shared selection leaked');
                 emit('GENERATE_AFTER_DATA',{});
                 const live=processor={abortController:new AbortController(),isStopped:false};
                 const signal=live.abortController.signal;
@@ -217,7 +231,7 @@ try {
             check(mode!=='late-reader'||unrelated===turns.length,'unrelated request consumed');
             runtime.dispose();
             return {views:views.length,requests:calls.length,adapterCalls,stops,aborts,finalWrites:writes.length};
-        },{src,mode});
+        },{src,lore,cards,mode});
         assert.deepEqual(errors,[]);
         console.log('PASS',mode,JSON.stringify(result));
         await page.close();

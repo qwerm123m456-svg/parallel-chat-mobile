@@ -4,12 +4,14 @@ import * as core from '../../../../script.js';
 import { installScrollQrCompatibility } from './qr-compat.js';
 import { installCharacterProfiles, sanitizeProfile } from './character-profiles.js';
 import * as nativeOpenAI from '../../../openai.js';
+import { installChatLore } from './chat-lore.js';
+import { installCardFolding } from './card-folding.js';
 
 const KEY = 'parallel_tavern';
 const CONTROLLER = '__PARALLEL_TAVERN_V2__';
 const nativeProxyModules = new WeakMap();
 const profileInstances = new WeakMap();
-const VERSION = '0.8.12';
+const VERSION = '0.8.13';
 
 function chooseRuntimeMode(settings) {
     if (['multi-window', 'low-memory'].includes(settings.runtimeMode)) return settings.runtimeMode;
@@ -492,8 +494,11 @@ async function initialize() {
         document.head.append(style);
         let regexEngine = null;
         try { regexEngine = await import('../../regex/engine.js'); } catch {}
+        let worldInfo = null;
+        try { worldInfo = await import('../../../world-info.js'); } catch { /* older hosts keep their own bindings */ }
         const { start } = await import('./runtime-low-memory.js');
         start({ settings, save: saveSettingsDebounced, nativeBusy: () => core.is_send_press, nativeSaving: () => core.isChatSaving,
+            worldInfo, installChatLore, installCardFolding,
             nativeCore: core, regexEngine, installProfiles: (win, options) => window.__PT_INSTALL_CHARACTER_PROFILES__(win, options) });
     } else await import('./runtime.js');
     window[CONTROLLER]?.setLauncherVisible(settings.showLauncher);

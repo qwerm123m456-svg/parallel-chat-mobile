@@ -1,11 +1,11 @@
-/* 并行对话 0.8.12 — 低内存单页面后台生成（基于 0.6.8-r7）。
+/* 并行对话 0.8.13 — 低内存单页面后台生成（基于 0.6.8-r7）。
  *
  * 不再为每个会话启动第二个酒馆页面（iframe）。切换对话时，只把正在进行的
  * 生成请求留在后台继续接收；切回该对话后，由酒馆原生流程把保存下来的响应
  * 重新走一遍（正则、变量脚本、保存都是原生逻辑）。不自行拼接提示词，不直接
  * 写聊天文件，不保存 API 密钥。
  */
-const VERSION = '0.8.12';
+const VERSION = '0.8.13';
 const KEY = '__PARALLEL_TAVERN_V2__';
 const MAX_SESSIONS = 3;
 const STORE = 'parallel-tavern.jobs.v1';
@@ -474,7 +474,7 @@ function enterSends(event, mode, mobile) {
     return value === 1 ? true : value === 0 ? !mobile : false;
 }
 
-export function start({ settings, save, installProfiles, nativeBusy, nativeSaving, nativeCore, regexEngine }) {
+export function start({ settings, save, installProfiles, nativeBusy, nativeSaving, nativeCore, regexEngine, worldInfo, installChatLore, installCardFolding }) {
     const host = window, doc = document;
     if (host[KEY]) return host[KEY];
     const ctx = () => host.SillyTavern.getContext();
@@ -2351,6 +2351,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             hostContract: { abiVersion: Number.isInteger(host.__TAURITAVERN__?.abiVersion) ? host.__TAURITAVERN__.abiVersion : null, publicLogIndex: typeof host.__TAURITAVERN__?.api?.dev?.llmApiLogs?.index === 'function' },
             mainApi: (() => { try { return ctx().mainApi; } catch { return null; } })(),
             group: !!current().group, current: sid(curKey),
+            lore: lore?.report(), cards: cards?.report(),
             state: { ...genState(), switching, switchingForMs: switching ? Date.now() - switchingSince : 0, reattachBusy, replayArmed: !!replayArm, fetchArmed: !!armed, parallelOn: isOn(), fetchHooked: host.fetch === parallelFetch, hasPromptEvent: !!events.GENERATE_AFTER_DATA, launcherSide, panelOpen, drafts: drafts.size },
             replyStorage: { ...storageStatus, manualSaveRetries: manualSaveRetries.size },
             backgroundWrite: { safeNativeCommit: settings.safeNativeCommit !== false, enabled: bgEnabled(), progress: settings.backgroundProgress === true, blocked: bgBlocked, active: bgActive, fast: settings.safeNativeCommit === false && settings.fastWriteBack !== false },
@@ -2508,6 +2509,14 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
     const panel = element('section'); panel.id = 'pt-panel'; panel.hidden = true;
     panel.setAttribute('aria-label', '并行角色会话'); panel.dataset.ttMobileSurface = 'free-window';
     const picker = element('section'); picker.id = 'pt-picker'; picker.hidden = true;
+    const lore = installChatLore?.({
+        ctx, current, settings, save, isOn, events, on, worldInfo, notify, doc, button, element,
+        active: key => !disposed && current().key === key && sessions.has(key),
+        busy: key => switching || reattachBusy || !!replayArm || isGenerating() || !!nativeStream()
+            || nativeSaving?.() === true || !!sessions.get(key)?.job,
+    });
+    const cards = installCardFolding?.({ host, doc, settings, save, isOn, on, events });
+    if (cards) teardown.push(cards.dispose);
     const toast = element('div'); toast.id = 'pt-toast'; toast.hidden = true; toast.setAttribute('role', 'status');
     const handoffIndicator = element('div'); handoffIndicator.id = 'pt-handoff'; handoffIndicator.hidden = true;
     handoffIndicator.setAttribute('role', 'status'); handoffIndicator.setAttribute('aria-live', 'polite');
@@ -2892,6 +2901,7 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             more.setAttribute('aria-expanded', String(controlsKey === session.key)); sessionRow.append(more); card.append(sessionRow);
             if (controlsKey === session.key) {
                 const controls = element('div', 'pt-actions');
+                if (lore) controls.append(button(here ? '世界书管理' : '切换并管理世界书', () => void showLore(session)));
                 if (status.busy) controls.append(button('停止生成', () => stopSession(session)));
                 if (here && (job?.readbackPending || (replayReviewAt(job) && !jobError(job)))) controls.append(button('重新核对已有回复', () => requestExistingReadback(job)));
                 if (job && !job.nativeReadbackOnly && !replayReviewAt(job) && !job.attached && job.status !== 'running' && job.head && job.mismatch && here && !jobError(job) && markedIndex(job) >= 0) controls.append(button('直接写入原消息', () => void writeDirect(job)));
@@ -2924,7 +2934,15 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
             sound.setAttribute('role', 'switch'); sound.setAttribute('aria-checked', String(soundEnabled));
             const tips = element('details');
             tips.append(element('summary', '', '使用说明'), element('p', 'pt-muted', '发出消息后，从这里切到别的对话，原来的回复会在后台继续接收；切回时自动写入聊天。最多 3 个会话同时生成。刷新或退出页面会中断还没收完的回复，已收完但没写回的会保留。群聊与扩展自己发起的请求不转入后台。'));
-            menu.append(theme, sound, button('复制诊断', () => void exportDiagnostics()), tips); panel.insertBefore(menu, footer);
+            menu.append(theme, sound);
+            if (cards) {
+                const fold = button(`折叠重复卡片：${cards.enabled() ? '开启' : '关闭'}`, () => {
+                    cards.toggle(); render();
+                }, '折叠重复卡片');
+                fold.setAttribute('role', 'switch'); fold.setAttribute('aria-checked', String(cards.enabled()));
+                menu.append(fold, element('span', 'pt-muted pt-fold-count', cards.summary()));
+            }
+            menu.append(button('复制诊断', () => void exportDiagnostics()), tips); panel.insertBefore(menu, footer);
         }
     }
     function refreshLive() {
@@ -2939,6 +2957,10 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         }
         settle(); updateLauncher();
         if (!panelOpen || pickerOpen) return;
+        if (menuOpen && cards) {
+            const label = panel.querySelector('.pt-fold-count'), value = cards.summary();
+            if (label && label.textContent !== value) label.textContent = value;
+        }
         for (const card of panel.querySelectorAll('.pt-card[data-session]')) {
             const session = sessions.get(card.dataset.session);
             if (!session) continue;
@@ -2965,6 +2987,16 @@ export function start({ settings, save, installProfiles, nativeBusy, nativeSavin
         return select;
     }
     function saveSortMode(value) { try { host.localStorage.setItem(SORT_KEY, value); } catch { /* optional */ } }
+    async function showLore(session) {
+        const key = session.key;
+        if (switching || !isOn() || disposed || !lore) return;
+        if (current().key !== key) await openSession(session);
+        if (disposed || switching || !isOn() || current().key !== key || sessions.get(key) !== session) return;
+        const close = (hide = false) => { pickerOpen = false; panelOpen = !hide; render(); };
+        pickerOpen = true; panelOpen = true;
+        lore.show(picker, session, close);
+        render(); panel.scrollTop = 0;
+    }
     function showPicker() {
         const memo = pickerMemo; pickerMemo = null;
         pickerOpen = true; panelOpen = true;

@@ -19,11 +19,12 @@ const required = new Map([
   ['host-reader-810.mjs',24],
   ['interrupted-stream-811.mjs',30],
   ['late-replay-812.mjs',53],
+  ['chat-lore-813.mjs',50],
 ]);
 const version = JSON.parse(read('manifest.json')).version;
-for (const path of ['index.js','runtime-low-memory.js']) {
+for (const path of ['index.js','runtime-low-memory.js','chat-lore.js','card-folding.js']) {
   const actual = read(path).match(/const VERSION = '([^']+)'/)?.[1];
-  if (actual !== version) throw new Error('Version mismatch: '+path);
+  if (['index.js','runtime-low-memory.js'].includes(path) && actual !== version) throw new Error('Version mismatch: '+path);
   // Parse actual ESM syntax without executing browser-specific code.
   const syntax = spawnSync(process.execPath, ['--input-type=module','--check'], {
     input:read(path), encoding:'utf8', timeout:15000, maxBuffer:1024*1024,
