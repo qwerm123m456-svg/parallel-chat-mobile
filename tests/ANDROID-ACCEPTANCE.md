@@ -1,4 +1,4 @@
-# Regression and Android acceptance — v0.8.16 candidate
+# Regression and Android acceptance — v0.8.17 candidate
 
 ## Automated gate
 Run from the repository root with Node.js 22 or later:
@@ -32,12 +32,21 @@ node tests/browser-stable-fold.mjs chrome --measure-815
 
 Measure a surviving line's position in the viewport. A change in scrollTop is expected when copies above the line collapse. Look for repeated reloads and movement of the line itself. Also check a long flex layout with five pairs, an oversized final copy, intermittent loading, touch hold and cancellation, inertial scrolling, a tap in the surviving frame, a helper that goes invisible, forced removal, disabled state, chat changes and teardown. This model tests a possible feedback loop. It cannot identify the renderer responsible on a phone.
 
+To repeat the 0.8.16 comparison using the original Git commit, run the following command in a checkout containing that commit.
+
+~~~sh
+node tests/browser-stable-fold.mjs chrome --measure-816
+~~~
+
+The offline fixture parks one or both frames using measured, inert placeholders, then recreates them. It also tests a replacement during touch, late panel contents, a changed payload with identical labels, a missing stylesheet and five repeated nested releases. The strict matching and loop guard must remain in effect. In the full-message removal case the host provides no spacer. Compare its movement against the disabled control and report any remaining displacement separately, even when the card folds again.
+
 ### Android check for this change (pending)
 
-1. Wait for generation, saving and pending replay to finish. Save any drafts. Update the existing single-page extension once and confirm version 0.8.16. Keep the theme and other renderers unchanged.
+1. Wait for generation, saving and pending replay to finish. Save any drafts. Update the existing single-page extension once and confirm version 0.8.17. Keep the theme and other renderers unchanged.
 2. Use the same already saved message throughout. Compare folding off and on. Upgrades preserve a manually disabled switch. No generation, new chat, or model call is needed for the scroll check.
 3. Drag slowly, hold a finger down, then flick up and down for 10 seconds. Wait another 5 seconds. Watch the same line for reversals, blank frames, and a changing scroll thumb. At the chat end check for empty space after the last message. Only try controls with known local, non-sending actions.
-4. Switch to another idle chat and back. A stable matching pair should leave one usable copy. An unstable pair may remain expanded. Record the time and changes in cards.folded, cards.paused, cards.changes and cards.frameLoads. Stop and disable folding if the loop returns. Do not share messages, credentials or raw chat dumps.
+4. Take both cards fully offscreen and return to the same message. Allow five seconds to settle. Repeat twice. Check the summary beneath the switch for missing styles, a mismatch, an unreadable frame, a placeholder or a paused pair. Record only the timestamp and that line.
+5. Switch to another idle chat and back. A stable matching pair should leave one usable copy. An unstable pair may remain expanded. Record the time and changes in cards.folded, cards.paused, cards.changes and cards.frameLoads. Stop and disable folding if the loop returns. Do not share messages, credentials or raw chat dumps.
 
 ## Other real host acceptance (not yet performed)
 Use a separate test installation or disposable test chats with ordinary neutral prompts. Keep the actual model/connection settings consistent, and use the same prompt per paired trial. Do not alter safety settings, request payloads, or provider responses. Do not use personal conversation content. Preserve genuine provider error and refusal outcomes.

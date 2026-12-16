@@ -7,17 +7,22 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 const { chromium } = createRequire(import.meta.url)('playwright');
 const baseline = process.argv.includes('--measure-815');
+const measure816 = process.argv.includes('--measure-816');
+const lifecycle = ['lease','lease-fast','helper-only','recycle-off','recycle','late-panel','changed-pair'];
 const rootDir = fileURLToPath(new URL('../',import.meta.url));
-const read = (name, blob) => baseline
+const read = (name, blob) => measure816
+    ? execFileSync('git',['cat-file','blob','c4bd3829903002f63064dcb0a47b64304d3dc86a:'+name],{cwd:rootDir,encoding:'utf8'})
+    : baseline
     ? execFileSync('git',['cat-file','blob',blob],{cwd:rootDir,encoding:'utf8'})
     : readFileSync(new URL('../'+name,import.meta.url),'utf8');
 const code = read('card-folding.js','a3a27be29b6b2e02f0bc3b4a5deea7f197bde471');
 const style = read('low-memory.css','231e3a3eb3124661f066dbc8b92595f2b108b4c9');
 const browser = await chromium.launch({channel:process.argv.slice(2).find(s=>!s.startsWith('--')),headless:true});
+let recycleControl;
 const cases = ['off','unmount','control'];
-if (!baseline) cases.push('touch','parking','end','anchor','reload','visibility','cancel','long-chat','cleanup');
+if (!baseline) cases.push('touch','parking','end','anchor','reload','visibility','cancel','long-chat','cleanup','late-replacement','many-leases','style-missing','changed-text');
 try {
-    for (const mode of cases) {
+    for (const mode of measure816 ? lifecycle : baseline ? cases : [...cases,...lifecycle]) {
         const page = await browser.newPage({viewport:{width:360,height:720},isMobile:true,hasTouch:true,offline:true,serviceWorkers:'block'});
         const errors=[];
         page.on('pageerror',e=>errors.push(e.message));
@@ -26,8 +31,8 @@ try {
             'body{margin:0}#chat{position:relative;overflow:auto;height:640px;width:100%}.mes{position:relative}'+
             'iframe{display:block;width:100%;border:0}pre{display:none}#reader{height:40px}#tail{height:900px}'+
             '</style><main id="chat"><div style="height:600px"></div><div id="reader">Today</div><div id="tail"></div></main>');
-        await page.addStyleTag({content:style});
-        const result = await page.evaluate(async ({mode,code,baseline})=>{
+        if (mode!=='style-missing') await page.addStyleTag({content:style});
+        const result = await page.evaluate(async ({mode,code,baseline,lifecycle,measure816})=>{
             const {installCardFolding} = await import(URL.createObjectURL(new Blob([code],{type:'text/javascript'})));
             const attr=baseline?'data-pt-card-copy':'data-pt-folded-copy';
             const wait=ms=>new Promise(r=>setTimeout(r,ms));
@@ -39,12 +44,12 @@ try {
             const chat=document.getElementById('chat'),reader=document.getElementById('reader');
             if(mode!=='anchor')chat.style.overflowAnchor='none';
             const listeners={}, events={APP_READY:'ready',CHAT_CHANGED:'chat',GENERATION_ENDED:'end'};
-            const settings={foldDuplicateCards:mode!=='off'};
+            const settings={foldDuplicateCards:!['off','recycle-off'].includes(mode)};
             let saves=0,remounts=0,folds=0,restores=0;
             const source='<div id="rawData" hidden>wind</div><div id="optionsList"><button onclick="parent.taps++">Wind</button></div>';
             window.taps=0;
             function mount(wrap) {
-                const f=document.createElement('iframe');f.className='xiaobaix-iframe';f.srcdoc=source;wrap.append(f);return f;
+                const f=document.createElement('iframe');f.className='xiaobaix-iframe';f.srcdoc=mode==='late-panel'?source.replace(/<button.*?<\/button>/,''):source;wrap.append(f);return f;
             }
             function add(id,height=824,kept=824) {
                 const msg=document.createElement('div');msg.className='mes';msg.setAttribute('mesid',id);
@@ -55,6 +60,7 @@ try {
                 return {msg,wrap,helper,frame,folded:()=>wrap.hasAttribute(attr)};
             }
             const a=mode==='end'?add(1,1240,240):add(1);
+            if(mode==='many-leases')a.helper.parentElement.prepend(a.wrap);
             const b=mode==='parking'?add(2,200,200):null;
             const codeBefore=a.msg.querySelector('code').outerHTML;
             if(mode==='long-chat') {
@@ -168,6 +174,119 @@ try {
                 check(maxY-minY<=1&&Math.abs(startTop-chat.scrollTop-19404)<=1,'long chat moved');
                 cards.toggle();check(Math.abs(y()-startY)<=1,'multi-card restore moved reader');
                 return {copies:5,removedHeight:19404,readerJumps,readerRange:maxY-minY};
+            } else if(lifecycle.includes(mode)) {
+                const state=()=>({folds,restores,folded:cards.report().folded,paused:cards.report().paused,
+                    readerOffset:Math.round(y()-startY)});
+                const pause=async ms=>{await wait(ms);sample();};
+                const block=a.helper.parentElement;
+                // Both Android renderers keep an inert, measured placeholder
+                // while the runtime is away. Use only generic weather content.
+                function park(box,f) {
+                    box.dataset.ttRuntimePlaceholderHeight=String(box.offsetHeight);
+                    box.dataset.ttRuntimeIframeHeight=String(f.offsetHeight);
+                    box.style.height=box.offsetHeight+'px';box.style.visibility='hidden';
+                    box.setAttribute('inert','');box.setAttribute('aria-hidden','true');f.remove();
+                }
+                function back(box,f) {
+                    f.style.height=box.dataset.ttRuntimeIframeHeight+'px';box.append(f);
+                    delete box.dataset.ttRuntimePlaceholderHeight;delete box.dataset.ttRuntimeIframeHeight;
+                    box.style.removeProperty('height');box.style.removeProperty('visibility');
+                    box.removeAttribute('inert');box.removeAttribute('aria-hidden');
+                }
+                const isVisible=node=>node.isConnected&&node.offsetHeight>0&&getComputedStyle(node).visibility==='visible';
+                if(mode==='recycle-off') {
+                    await pause(620);a.msg.remove();await pause(110);const fresh=add(1);await pause(840);
+                    check(!a.folded()&&!fresh.folded()&&cards.report().changes.folds===0,'off control changed');
+                    return {...state(),readerRange:maxY-minY};
+                }
+                if(mode==='late-panel') {
+                    await pause(400);
+                    check(!a.folded(),'empty panel folded');
+                    a.frame.contentDocument.querySelector('#optionsList').innerHTML='<button>Wind</button>';
+                    await pause(1400);
+                } else {
+                    await until(a.folded,'first fold missed');
+                    await pause(490);
+                    const ticker=setInterval(sample,15);
+                    if(mode==='recycle') {
+                        a.msg.remove();await pause(110);
+                        const fresh=add(1);await pause(840);
+                        if(!measure816)check(fresh.folded()&&!a.folded(),'recycled message remained blocked');
+                    } else if(mode==='helper-only') {
+                        park(block,a.helper);await pause(200);
+                        check(isVisible(a.frame),'last usable frame stayed hidden');
+                        back(block,a.helper);await pause(860);
+                    } else {
+                        const fast=mode==='lease-fast';
+                        if(fast)chat.dispatchEvent(new TouchEvent('touchstart',{bubbles:true}));
+                        park(a.wrap,a.frame);park(block,a.helper);await pause(160);
+                        const parked=state();
+                        const newHelper=document.createElement('iframe');newHelper.id=a.helper.id;newHelper.srcdoc=source;
+                        back(block,newHelper);
+                        const replacement=document.createElement('iframe');replacement.className='xiaobaix-iframe';
+                        replacement.srcdoc=mode==='changed-pair'?source.replace('wind','cloud'):source;back(a.wrap,replacement);
+                        if(fast)chat.dispatchEvent(new TouchEvent('touchend',{bubbles:true}));
+                        await pause(950);
+                        check(isVisible(newHelper),'helper not restored');
+                        if(mode==='changed-pair') {
+                            check(!a.folded()&&isVisible(replacement),'changed raw data hidden');
+                            if(!measure816)check(cards.report().issues.different===1&&cards.summary().includes('内容不同'),'missing mismatch reason');
+                        }
+                        if(!measure816&&mode==='lease')check(!parked.readerOffset&&maxY-minY<=1,'placeholder moved reading line '+JSON.stringify(parked));
+                    }
+                    clearInterval(ticker);
+                }
+                if(!measure816&&mode!=='changed-pair')check(cards.report().folded===1&&!cards.report().paused,'matching copies stayed visible '+JSON.stringify(state()));
+                if(!measure816 && ['lease','lease-fast','helper-only'].includes(mode))check(maxY-minY<=1,'managed release moved reader');
+                if(!measure816)check(!JSON.stringify(cards.report()).includes('Wind'),'reported text');
+                return {...state(),readerRange:maxY-minY};
+            } else if(mode==='late-replacement') {
+                await until(a.folded,'first fold missed');await wait(480);
+                const next=document.createElement('iframe');next.className='xiaobaix-iframe';
+                next.style.height='824px';next.srcdoc=source.replace(/<button.*?<\/button>/,'');
+                a.frame.replaceWith(next);await wait(190);
+                check(!a.folded()&&cards.report().issues.waiting===1,'loading replacement hidden');
+                next.contentDocument.querySelector('#optionsList').innerHTML='<button>Wind</button>';
+                await until(a.folded,'newly populated replacement ignored');
+                check(!cards.report().paused&&Math.abs(y()-startY)<=1,'paused on a normal replacement');
+            } else if(mode==='many-leases') {
+                await until(a.folded,'nested copy missed');await wait(480);
+                const box=a.wrap, block=a.helper.parentElement;
+                const ticker=setInterval(sample,15);
+                for(let i=0;i<5;i++) {
+                    for(const [holder,frame] of [[box,a.frame],[block,a.helper]]) {
+                        holder.dataset.ttRuntimePlaceholderHeight=holder.dataset.ttRuntimeIframeHeight='824';
+                        holder.inert=true;holder.setAttribute('aria-hidden','true');
+                        holder.style.height='824px';holder.style.visibility='hidden';
+                        frame.remove();
+                    }
+                    // Bursts of six or more loads are intentionally coalesced.
+                    await until(()=>cards.report().changes.parked===i+1,'missed park');
+                    check(a.folded()&&!cards.report().folded,'parked copy presented as live');
+                    for(const [holder,frame] of [[block,a.helper],[box,a.frame]]) {
+                        if(holder===box)holder.prepend(frame);else holder.append(frame);
+                        delete holder.dataset.ttRuntimePlaceholderHeight;delete holder.dataset.ttRuntimeIframeHeight;
+                        holder.inert=false;holder.removeAttribute('aria-hidden');
+                        holder.style.removeProperty('height');holder.style.removeProperty('visibility');
+                    }
+                    await until(()=>cards.report().folded===1,'nested copy failed to resume');
+                }
+                clearInterval(ticker);sample();
+                const report=cards.report();
+                check(report.changes.parked===5&&report.changes.rechecked===5,'lease counter');
+                check(maxY-minY<=1&&!report.paused&&folds===1&&!restores,'repeat fold churn');
+                return {leases:report.changes.parked,folds,restores,readerRange:maxY-minY};
+            } else if(mode==='style-missing') {
+                await until(a.folded,'no fold attempted');
+                check(!cards.report().folded&&cards.report().styleMissing===1&&cards.summary().includes('样式未生效'),'missing CSS reported as success');
+            } else if(mode==='changed-text') {
+                await until(a.folded,'first fold missed');
+                const text=a.frame.contentDocument.querySelector('button').firstChild;
+                text.data='Rain';await until(()=>!a.folded(),'changed panel stayed hidden');
+                check(cards.report().issues.different===1,'incorrect diagnosis');
+                text.data='Wind';await until(a.folded,'unchanged size prevented recheck');
+                cards.dispose();const scans=cards.report().frameLoads.scans;text.data='Rain';await wait(300);
+                check(scans===cards.report().frameLoads.scans,'inactive observer');
             } else if(mode==='cleanup') {
                 await until(a.folded,'initial fold');
                 cards.toggle();await wait(100);check(!a.folded()&&saves===1,'manual off ignored');
@@ -186,13 +305,18 @@ try {
             return ['off','unmount','control','anchor'].includes(mode)
                 ? {folds,restores,remounts,moves,readerJumps,readerRange:maxY-minY}
                 : {folds,restores,remounts};
-        },{mode,code,baseline});
+        },{mode,code,baseline,lifecycle,measure816});
         if(mode==='touch') {
             await page.frameLocator('.TH-render iframe').getByRole('button',{name:'Wind'}).tap({timeout:3000});
             assert.equal(await page.evaluate(()=>window.taps),1);
         }
+        if(mode==='recycle-off')recycleControl=result;
+        if(mode==='recycle'&&!measure816) {
+            assert.ok(result.readerRange<=recycleControl.readerRange+1,'larger range than full removal with folding off');
+            assert.ok(Math.abs(result.readerOffset)<=Math.abs(recycleControl.readerOffset)+1,'larger net shift than control');
+        }
         assert.deepEqual(errors,[]);
-        console.log(baseline?'MEASURE 0.8.15':'PASS',mode,JSON.stringify(result));
+        console.log(baseline?'MEASURE 0.8.15':measure816?'MEASURE 0.8.16':'PASS',mode,JSON.stringify(result));
         await page.close();
     }
 } finally { await browser.close(); }

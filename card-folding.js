@@ -9,20 +9,35 @@ const FRAME = 'iframe[id^="TH-message--"]';
 const CANDIDATE = [HOST, WRAPPER, FRAME, 'iframe.xiaobaix-iframe'].join(',');
 const KINDS = ['optionsList', 'sscBody'];
 
-function cardInside(frame) {
+// Only observe known card fields. A renderer can populate them after load
+// without resizing the outer frame. Do not retain text in the tracked state.
+function cardInside(frame, fields) {
     try {
-        const doc = frame?.contentDocument;
-        if (!doc || doc.readyState !== 'complete') return null;
-        const raw = doc.getElementById('rawData')?.textContent?.trim();
-        if (!raw) return null;
+        const doc = frame.contentDocument;
+        if (!doc) return { issue:'unreadable' };
+        if (doc.readyState !== 'complete') return { issue:'waiting' };
+        const source = doc.getElementById('rawData');
+        const raw = source?.textContent?.trim();
+        if (source) fields.add(source);
         for (const kind of KINDS) {
             const panel = doc.getElementById(kind);
-            if (!panel?.childElementCount) continue;
-            const visible = panel.textContent?.trim();
-            if (visible) return { kind, raw, visible };
+            if (!panel) continue;
+            fields.add(panel);
+            const visible = panel.childElementCount && panel.textContent?.trim();
+            if (raw && visible) return { kind, raw, visible };
+            return { issue:'waiting' };
         }
-    } catch { /* sandboxed or cross-origin: show both */ }
-    return null;
+        return { issue:source ? 'waiting' : 'unsupported' };
+    } catch { return { issue:'unreadable' }; }
+}
+
+function placeholder(node) {
+    return node?.hasAttribute('inert') && node.getAttribute('aria-hidden') === 'true'
+        && Number(node.dataset.ttRuntimePlaceholderHeight) > 0 && Number(node.dataset.ttRuntimeIframeHeight) > 0;
+}
+
+function emptyIssues() {
+    return { waiting:0, unreadable:0, unsupported:0, different:0, invisible:0, placeholder:0 };
 }
 
 function previousWrapper(node) {
@@ -32,35 +47,45 @@ function previousWrapper(node) {
 }
 
 export function inspectCards(message, visible) {
-    const copies = new Set(), watch = new Set(), targets = new Map();
+    const copies = new Set(), watch = new Set(), targets = new Map(), fields = new Set();
+    const issues = emptyIssues();
     let pairs = 0, ordinal = 0;
     for (const block of message.querySelectorAll(HOST)) {
         const slot = ordinal++;
         const sources = block.querySelectorAll(':scope > pre');
         const helpers = block.querySelectorAll(':scope > ' + FRAME);
-        if (sources.length !== 1 || helpers.length !== 1) continue;
+        if (sources.length !== 1) continue;
         const pre = sources[0], helper = helpers[0];
         if (!pre.querySelector('code')) continue;
         const wrappers = [previousWrapper(pre), previousWrapper(block)];
         if (!wrappers.some(Boolean)) continue;
-        const kept = cardInside(helper);
+        if (placeholder(block)) { issues.placeholder++; continue; }
+        if (helpers.length !== 1) continue;
+        const kept = cardInside(helper,fields);
         for (const [side,wrapper] of wrappers.entries()) {
             if (!wrapper) continue;
+            if (placeholder(wrapper)) { issues.placeholder++; continue; }
             const frames = wrapper.querySelectorAll(':scope > iframe.xiaobaix-iframe');
             if (frames.length !== 1 || wrapper.childElementCount !== 1) continue;
             pairs++;
-            const other = cardInside(frames[0]);
-            if (!kept || !other || kept.kind !== other.kind || kept.raw !== other.raw || kept.visible !== other.visible) continue;
-            const frame = frames[0];
+            const frame = frames[0], other = cardInside(frame,fields);
+            if (kept.issue || other.issue) { issues[kept.issue || other.issue]++; continue; }
+            if (kept.kind !== other.kind || kept.raw !== other.raw || kept.visible !== other.visible) {
+                issues.different++; continue;
+            }
             watch.add(helper); watch.add(frame); watch.add(wrapper);
-            if (!visible(helper) || !frame.offsetHeight || !wrapper.offsetWidth || !wrapper.offsetHeight) continue;
-            if (!wrapper.hasAttribute(COPY) && (!visible(frame) || !visible(wrapper))) continue;
+            if (!visible(helper) || !frame.offsetHeight || !wrapper.offsetWidth || !wrapper.offsetHeight
+                || (!wrapper.hasAttribute(COPY) && (!visible(frame) || !visible(wrapper)))) {
+                issues.invisible++; continue;
+            }
             copies.add(wrapper);
             targets.set(wrapper,{ helper, frame, pre, slot:slot + '-' + side, width:wrapper.offsetWidth, limit:helper.offsetHeight,
                 sizes:[wrapper.offsetWidth,wrapper.offsetHeight,frame.offsetHeight,helper.offsetWidth,helper.offsetHeight].join('/') });
         }
     }
-    return { pairs, copies, watch, targets };
+    const helpers = message.querySelectorAll(FRAME).length;
+    const boxes = message.querySelectorAll('iframe.xiaobaix-iframe').length;
+    return { pairs, copies, watch, fields, targets, issues, helpers, boxes };
 }
 
 export function installCardFolding({ host, doc, on, events, isOn, settings, save }) {
@@ -68,9 +93,9 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
     const tracked = new Map();
     const pending = new Set();
     const localIds = new WeakMap(), guards = new Map();
-    let nextId = 0, quietUntil = 0, timerDue = 0;
+    let nextId = 0, gesture = 0, quietUntil = 0, timerDue = 0;
     let touching = false, resumeOnRelease = false;
-    const changes = { folds:0, restores:0, deferred:0, unstable:0, anchored:0 };
+    const changes = { folds:0, restores:0, deferred:0, unstable:0, anchored:0, parked:0, rechecked:0 };
     // This key lives only for the current chat. Survive replacement of a frame
     // or wrapper in the same slot without retaining its contents or URL.
     function slotKey(msg, slot) {
@@ -113,6 +138,18 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
         visibilityChecks.get(node)?.disconnect();
         visibilityChecks.delete(node);
     }
+    function trackFields(msg, old, next) {
+        if (old && old.fields.size === next.fields.size && [...old.fields].every(field => next.fields.has(field))) {
+            next.observer = old.observer;
+            return;
+        }
+        old?.observer?.disconnect();
+        if (!next.fields.size) return;
+        next.observer = new host.MutationObserver(() => schedule(msg));
+        for (const field of next.fields) {
+            next.observer.observe(field,{ subtree:true, childList:true, characterData:true });
+        }
+    }
     function reveal(wrapper, target, unstable = false) {
         if (!wrapper.hasAttribute(COPY)) return;
         wrapper.removeAttribute(COPY);
@@ -121,11 +158,11 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
         changes.restores++;
         if (!target) return;
         const now = host.performance.now(), previous = guards.get(target.key);
-        // One renderer may park or replace a frame after a fold. Do not try
-        // to hide the newly mounted replacement over and over again.
-        const paused = unstable || previous?.paused || (previous && now - previous.at < 8000);
+        // An actual user gesture can bring another lease into view. Scroll
+        // events from layout or our own compensation must not reset the guard.
+        const paused = unstable || previous?.paused || (previous?.gesture === gesture && now - previous.at < 8000);
         if (paused && !previous?.paused) changes.unstable++;
-        guards.set(target.key, { at:now, paused:!!paused });
+        guards.set(target.key, { at:now, gesture, paused:!!paused });
         if (guards.size > 256) guards.delete(guards.keys().next().value);
     }
     function restore(msg, showing) {
@@ -134,13 +171,15 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
         for (const [wrapper,target] of result.targets) {
             if (!wrapper.hasAttribute(COPY)) continue;
             if (showing) showing.push([wrapper,target]);
-            else reveal(wrapper,target,!msg.isConnected);
+            else reveal(wrapper,target);
         }
+        result.observer?.disconnect();
         for (const node of result.watch) unobserve(node);
         tracked.delete(msg);
     }
     function interaction(event) {
         // Scroll and touch handlers never read layout or modify a message.
+        if (event.type === 'touchstart' || event.type === 'wheel') gesture++;
         if (event.type === 'touchstart' || event.type === 'touchmove') touching = true;
         quietUntil = host.performance.now() + IDLE_MS;
     }
@@ -168,19 +207,27 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
         // Account for a copy above the viewport. Measure the same surviving
         // element again so native scroll anchoring is never applied twice.
         for (const [wrapper,target] of [...list,...showing]) {
-            if (!root.contains(target.helper) || !target.helper.offsetHeight) continue;
-            const y = target.helper.getBoundingClientRect().top;
+            const keeper = target.helper?.isConnected ? target.helper : target.pre.closest(HOST);
+            if (!root.contains(keeper) || !keeper.offsetHeight || !root.contains(wrapper)) continue;
+            const y = keeper.getBoundingClientRect().top;
             const edge = wrapper.hasAttribute(COPY) ? y : wrapper.getBoundingClientRect().bottom;
             if (edge > top) continue;
-            if (y > before) { anchor = target.helper; before = y; }
+            if (y > before) { anchor = keeper; before = y; }
         }
         for (const item of showing) reveal(...item);
         for (const [wrapper,target] of list) {
             if (guards.get(target.key)?.paused || !root.contains(wrapper) || !root.contains(target.helper)) continue;
             wrapper.style.setProperty(WIDTH, target.width + 'px');
             wrapper.style.setProperty(LIMIT, target.limit + 'px');
+            target.gesture = gesture;
             wrapper.setAttribute(COPY, '');
             changes.folds++;
+        }
+        // Check the loaded CSS once per new fold, not on every panel tick.
+        for (const [wrapper,target] of list) {
+            if (!wrapper.hasAttribute(COPY)) continue;
+            const style = host.getComputedStyle(wrapper);
+            target.styleMissing = style.visibility !== 'hidden' || style.position !== 'absolute';
         }
         if (anchor?.isConnected) {
             const delta = anchor.getBoundingClientRect().top - before;
@@ -216,16 +263,40 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
             stats.scans++;
             const next = inspectCards(msg, visible);
             for (const [wrapper,target] of old?.targets ?? []) {
+                if (!wrapper.hasAttribute(COPY)) continue;
                 const current = next.targets.get(wrapper);
-                if (!current || current.frame !== target.frame || current.helper !== target.helper || current.pre !== target.pre) {
-                    const replaced = !wrapper.isConnected || !target.frame.isConnected || !target.helper.isConnected
-                        || !wrapper.offsetHeight || !target.frame.offsetHeight || !!current;
-                    if (wrapper.hasAttribute(COPY)) showing.push([wrapper,target,replaced]);
+                if (current) {
+                    // Replacing one or both frames during a drag is normal. The
+                    // *new* pair just passed the full content and visibility test.
+                    if (current.frame !== target.frame || current.helper !== target.helper) changes.rechecked++;
+                    current.gesture = target.gesture;
+                    current.styleMissing = target.styleMissing;
+                    continue;
                 }
+                const block = target.pre.closest(HOST);
+                const sameSource = msg.contains(target.pre) && block
+                    && (previousWrapper(target.pre) === wrapper || previousWrapper(block) === wrapper);
+                if (sameSource && placeholder(wrapper) && !wrapper.childElementCount) {
+                    // This empty spacer belongs to an already folded copy. Giving
+                    // it its full height again would insert a blank card above the
+                    // reader. Never carry detached frames or documents forward.
+                    if (!target.parked) changes.parked++;
+                    next.targets.set(wrapper,{ ...target, parked:true, helper:null, frame:null });
+                    continue;
+                }
+                // If the keeper disappears, show the other live card. A single
+                // managed release or message recycle must not poison this slot.
+                const managed = target.parked || placeholder(block) || placeholder(wrapper);
+                const hasReplacement = sameSource && wrapper.querySelector(':scope > iframe.xiaobaix-iframe')
+                    && block.querySelector(':scope > ' + FRAME);
+                const forced = !managed && sameSource && target.gesture === gesture
+                    && (!hasReplacement || (target.frame?.isConnected && (!wrapper.offsetHeight || !target.frame.offsetHeight)));
+                showing.push([wrapper,target,forced]);
             }
             const now = host.performance.now();
             let remaining = Infinity;
             for (const [wrapper,target] of next.targets) {
+                if (target.parked) continue;
                 target.key = slotKey(msg,target.slot);
                 const previous = old?.targets.get(wrapper);
                 if (wrapper.hasAttribute(COPY)) {
@@ -245,7 +316,9 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
             if (remaining !== Infinity) { deferred.push(msg); wake(remaining); }
             for (const frame of old?.watch ?? []) if (!next.watch.has(frame)) unobserve(frame);
             for (const frame of next.watch) if (!old?.watch.has(frame)) observe(frame);
-            if (next.pairs) tracked.set(msg, next);
+            if (!next.pairs) next.fields.clear();
+            trackFields(msg, old, next);
+            if (next.helpers || next.boxes || next.targets.size || next.issues.placeholder) tracked.set(msg, next);
             else tracked.delete(msg);
         }
         for (const msg of deferred) pending.add(msg);
@@ -308,7 +381,7 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
         for (const msg of tracked.keys()) restore(msg, showing);
         if (showing) applyChanges([], showing);
         if (timer !== null) host.clearTimeout(timer);
-        pending.clear(); guards.clear(); quietUntil = timerDue = 0; timer = null; root = null;
+        pending.clear(); guards.clear(); gesture = quietUntil = timerDue = 0; timer = null; root = null;
     }
     function attach() {
         const chat = doc.getElementById('chat');
@@ -321,16 +394,24 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
             for (const name of releases) host.addEventListener(name, release, {capture:true, passive:true});
             observer.observe(root, { childList:true, subtree:true });
         }
-        for (const block of root.querySelectorAll(HOST)) schedule(block);
+        for (const block of root.querySelectorAll(HOST + ',' + WRAPPER)) schedule(block);
     }
     function report() {
-        let pairs = 0, matches = 0, folded = 0;
+        let pairs = 0, matches = 0, folded = 0, styleMissing = 0, helpers = 0, boxes = 0;
+        const issues = emptyIssues();
         for (const entry of tracked.values()) {
             pairs += entry.pairs; matches += entry.copies.size;
-            for (const wrapper of entry.copies) if (wrapper.hasAttribute(COPY)) folded++;
+            helpers += entry.helpers; boxes += entry.boxes;
+            for (const key of Object.keys(issues)) issues[key] += entry.issues[key];
+            for (const wrapper of entry.copies) {
+                const target = entry.targets.get(wrapper);
+                if (!wrapper.hasAttribute(COPY) || !target.frame?.isConnected || !target.helper?.isConnected) continue;
+                if (target.styleMissing) styleMissing++;
+                else folded++;
+            }
         }
         const paused = [...guards.values()].filter(v => v.paused).length;
-        return { enabled:enabled(), pairs, matches, folded, paused, changes:{...changes}, frameLoads:{ ...stats, busiest:stats.busiest && { ...stats.busiest } } };
+        return { enabled:enabled(), pairs, matches, folded, paused, styleMissing, issues, helpers, boxes, changes:{...changes}, frameLoads:{ ...stats, busiest:stats.busiest && { ...stats.busiest } } };
     }
     on(events.APP_READY, attach);
     on(events.CHAT_CHANGED, () => { reset(); attach(); });
@@ -345,9 +426,18 @@ export function installCardFolding({ host, doc, on, events, isOn, settings, save
         },
         summary() {
             if (!enabled()) return '保留所有渲染结果，已停止检查重复卡片。';
-            const { folded, paused } = report();
-            return '停稳后自动折叠，已折叠 ' + folded + ' 份重复卡片。'
-                + (paused ? '有 ' + paused + ' 组反复变化，已暂时保留两份。' : '');
+            const { pairs, matches, folded, paused, issues, styleMissing, helpers, boxes } = report();
+            let note = '';
+            if (styleMissing) note = '折叠样式未生效。';
+            else if (paused) note = '有 ' + paused + ' 组反复变化，已暂时保留两份。';
+            else if (matches > folded || pending.size) note = '正在等滑动或卡片加载结束。';
+            else if (issues.waiting || issues.placeholder) note = '部分卡片还在加载或占位。';
+            else if (issues.different) note = '内容不同的卡片已保留。';
+            else if (issues.unreadable) note = '部分卡片无法读取。';
+            else if (issues.invisible) note = '部分卡片尚不可见。';
+            else if (!pairs) note = '未找到同一代码块的两份卡片（助手 ' + helpers + '，小白 X ' + boxes + '）。';
+            else if (!folded && issues.unsupported) note = '未识别出行动选项或场景特写。';
+            return '已折叠 ' + folded + ' 份重复卡片。' + note;
         },
         dispose() {
             disposed = true;
