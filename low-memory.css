@@ -222,6 +222,15 @@ body[data-pt-handoff="true"] :is(#send_but,#mes_stop){visibility:hidden!importan
 @media(max-width:355px){#pt-panel .pt-w-scroll{padding-inline:10px}#pt-panel .pt-w-scroll>.pt-w-group{gap:5px}#pt-panel .pt-w-group small{font-size:10.5px}}
 @media(max-height:450px){#pt-panel .pt-books .pt-w-head{padding-block:2px}#pt-panel .pt-w-tabs,#pt-panel .pt-w-search{margin-block:2px}#pt-panel .pt-w-footer{padding-block:4px}}
 #pt-panel .pt-fold-count{flex-basis:100%;margin:1px 4px}
-#chat .mes_text .xiaobaix-iframe-wrapper[data-pt-card-copy]{display:none!important}
+/* Keep a measurable box for the renderer's own size and lifecycle checks. */
+#chat .mes_text .xiaobaix-iframe-wrapper[data-pt-folded-copy]{
+    position:absolute!important;inset:auto!important;box-sizing:border-box!important;
+    width:var(--pt-copy-width)!important;max-width:100%!important;margin:0!important;
+    min-height:0!important;max-height:var(--pt-copy-max-height)!important;
+    overflow:clip!important;overflow-anchor:none!important;
+    opacity:0!important;visibility:hidden!important;pointer-events:none!important;
+    transition:none!important;animation:none!important
+}
+#chat .mes_text .xiaobaix-iframe-wrapper[data-pt-folded-copy]>iframe{visibility:hidden!important;pointer-events:none!important}
 #pt-launcher .pt-portrait[data-unread="true"]{box-shadow:0 0 0 2px #c28880}
 #pt-launcher[data-night="true"] .pt-portrait[data-unread="true"]{box-shadow:0 0 0 2px #ba7e94}

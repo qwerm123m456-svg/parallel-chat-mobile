@@ -156,10 +156,11 @@ try {
             }
             const a=insert('optionsList',true),b=insert('sscBody',false),c=insert('optionsList',false,'Day','Night');
             const d=insert('unrelated',true);
-            const shown=wrapper=>wrapper.getBoundingClientRect().height>0;
+            const shown=wrapper=>wrapper.getBoundingClientRect().height>0&&getComputedStyle(wrapper).visibility==='visible'&&getComputedStyle(wrapper).opacity!=='0';
             await until(()=>report().cards.folded===2,'expected two exact pairs');
             check(report().cards.pairs===4,'pair count');
             check(!shown(a.wrap)&&!shown(b.wrap)&&shown(a.th)&&shown(b.th),'shared source fold');
+            check([a,b].every(p=>p.wrap.offsetHeight>0&&p.xb.offsetHeight>0&&getComputedStyle(p.wrap).pointerEvents==='none'),'hidden renderer lost its box or accepts input');
             check(shown(c.wrap)&&shown(d.wrap),'unrelated iframe hidden');
             check(area.querySelectorAll('iframe').length===8,'frame removed');
             let taps=0;

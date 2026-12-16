@@ -1,4 +1,4 @@
-# Regression and Android acceptance — v0.8.15 candidate
+# Regression and Android acceptance — v0.8.16 candidate
 
 ## Automated gate
 Run from the repository root with Node.js 22 or later:
@@ -17,11 +17,29 @@ node tests/browser-parallel-live.mjs chrome
 node tests/browser-chat-tools.mjs chrome
 node tests/browser-pending-review.mjs chrome
 node tests/browser-stream-review.mjs chrome
+node tests/browser-stable-fold.mjs chrome
 ```
 
-With the original 0.8.14 commit available locally, add `--measure-814` to the last command to measure two idle ticks against that release. The new suite counts attribute mutations and geometry reads inside the launcher and badge. It also verifies synthetic load bursts, local storage failures, saved drafts, stale clicks, and manual release. These checks measure DOM work in Chrome. They cannot establish why a particular Android frame moved.
+With the original 0.8.14 commit available locally, add `--measure-814` to the stream review command to measure two idle ticks against that release. The stream review suite counts attribute mutations and geometry reads inside the launcher and badge. It also verifies synthetic load bursts, local storage failures, saved drafts, stale clicks, and manual release. These checks measure DOM work in Chrome. They cannot establish why a particular Android frame moved.
 
-## Real host acceptance (not yet performed)
+## Scrolling and duplicate cards
+
+The stable fold suite uses offline weather cards and the actual plugin code. Its synthetic renderer can detach a frame when its wrapper reaches zero height and mount it again when revealed. To compare the three control cases in a Git checkout that includes the 0.8.15 blobs, run the following command.
+
+~~~sh
+node tests/browser-stable-fold.mjs chrome --measure-815
+~~~
+
+Measure a surviving line's position in the viewport. A change in scrollTop is expected when copies above the line collapse. Look for repeated reloads and movement of the line itself. Also check a long flex layout with five pairs, an oversized final copy, intermittent loading, touch hold and cancellation, inertial scrolling, a tap in the surviving frame, a helper that goes invisible, forced removal, disabled state, chat changes and teardown. This model tests a possible feedback loop. It cannot identify the renderer responsible on a phone.
+
+### Android check for this change (pending)
+
+1. Wait for generation, saving and pending replay to finish. Save any drafts. Update the existing single-page extension once and confirm version 0.8.16. Keep the theme and other renderers unchanged.
+2. Use the same already saved message throughout. Compare folding off and on. Upgrades preserve a manually disabled switch. No generation, new chat, or model call is needed for the scroll check.
+3. Drag slowly, hold a finger down, then flick up and down for 10 seconds. Wait another 5 seconds. Watch the same line for reversals, blank frames, and a changing scroll thumb. At the chat end check for empty space after the last message. Only try controls with known local, non-sending actions.
+4. Switch to another idle chat and back. A stable matching pair should leave one usable copy. An unstable pair may remain expanded. Record the time and changes in cards.folded, cards.paused, cards.changes and cards.frameLoads. Stop and disable folding if the loop returns. Do not share messages, credentials or raw chat dumps.
+
+## Other real host acceptance (not yet performed)
 Use a separate test installation or disposable test chats with ordinary neutral prompts. Keep the actual model/connection settings consistent, and use the same prompt per paired trial. Do not alter safety settings, request payloads, or provider responses. Do not use personal conversation content. Preserve genuine provider error and refusal outcomes.
 
 1. One foreground chat: establish the baseline, including native displayed and persisted results.
